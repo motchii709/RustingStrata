@@ -3952,17 +3952,22 @@ extern "C" __global__ void __launch_bounds__(256, 5) deltanet_seq(const float* y
             int tt = i / rb, c = i % rb;
             vs[i] = jb + c < dv ? y[(size_t)(t0 + tt) * ych + 2 * nk * dk + vh * dv + jb + c] : 0.0f;
         }
-        if (threadIdx.x < n) gb[threadIdx.x] = g[(t0 + threadIdx.x) * nv + vh];
-        else if (threadIdx.x >= 32 && threadIdx.x < 32 + n) gb[threadIdx.x] = beta[(t0 + threadIdx.x - 32) * nv + vh];
+        if (threadIdx.x < n) {
+            float ng = g[(t0 + threadIdx.x) * nv + vh];
+            if (dtb) ng = softplus(ng + dtb[vh]) * ga[vh];
+            gb[threadIdx.x] = expf(ng);
+        } else if (threadIdx.x >= 32 && threadIdx.x < 32 + n) {
+            float bt = beta[(t0 + threadIdx.x - 32) * nv + vh];
+            if (dtb) bt = sigmoid(bt);
+            gb[threadIdx.x] = bt;
+        }
         __syncthreads();
         if (!act) continue;
         for (int u = 0; u < n; u++) {
             int tok = t0 + u;
             const float4* k4 = (const float4*)(kq + u * 2 * dk) + s;
             const float4* q4 = k4 + h4;
-            float ng = gb[u], bt = gb[32 + u], vt = vs[u * rb + j - jb], sk = 0.0f, oq = 0.0f;
-            if (dtb) { ng = softplus(ng + dtb[vh]) * ga[vh]; bt = sigmoid(bt); }
-            float decay = expf(ng);
+            float decay = gb[u], bt = gb[32 + u], vt = vs[u * rb + j - jb], sk = 0.0f, oq = 0.0f;
 #pragma unroll
             for (int i = 0; i < 4; i++) {
                 float4 kv = k4[L * i];
@@ -4235,24 +4240,53 @@ template<int BITS> __device__ __forceinline__ void kv_put_tq(u16* c, size_t e, i
 // reconstruction-corrected norm; K/V stay rotated and only the attention output is de-rotated.
 static __constant__ unsigned TQ_S1[4] = {0xE46A0359u, 0x42F85949u, 0xA4C63BBBu, 0x49F250A9u};
 static __constant__ unsigned TQ_S2[4] = {0x16ACEE90u, 0x3F628FDCu, 0xB7A5357Au, 0xBEA56562u};
-static __constant__ float TQ_C4[16] = {
+static __device__ __align__(64) const float TQ_C4[16] = {
     -0.241529f,-0.182877f,-0.143016f,-0.111036f,-0.083292f,-0.058050f,-0.034299f,-0.011349f,
      0.011349f, 0.034299f, 0.058050f, 0.083292f, 0.111036f, 0.143016f, 0.182877f, 0.241529f};
 static __constant__ float TQ_M4[15] = {
     -0.212203f,-0.162947f,-0.127026f,-0.097164f,-0.070671f,-0.046174f,-0.022824f,0.0f,
      0.022824f, 0.046174f, 0.070671f, 0.097164f, 0.127026f, 0.162947f, 0.212203f};
-static __constant__ float TQ_C3[8] = {
+static __device__ __align__(32) const float TQ_C3[8] = {
     -0.190207f,-0.118786f,-0.066822f,-0.021663f, 0.021663f, 0.066822f, 0.118786f, 0.190207f};
 static __constant__ float TQ_M3[7] = {
     -0.154496f,-0.092804f,-0.044243f,0.0f, 0.044243f, 0.092804f, 0.154496f};
-static __constant__ float TQ_C2[4] = { -0.133462f, -0.039994f, 0.039994f, 0.133462f };
+static __device__ __align__(16) const float TQ_C2[4] = { -0.133462f, -0.039994f, 0.039994f, 0.133462f };
 static __constant__ float TQ_M2[3] = { -0.086728f, 0.0f, 0.086728f };
-template<> __device__ __forceinline__ int tq_nearest<4>(float v) { int i=0; for(;i<15;i++) if(v<TQ_M4[i]) break; return i; }
+template<> __device__ __forceinline__ int tq_nearest<4>(float v) {
+    bool pos = !(v < 0.0f);
+    float a = fabsf(v);
+    auto cmp = [&](float t) -> bool { return pos ? !(a < t) : (a > t); };
+    int k = cmp(TQ_M4[11]) ? 4 : 0;
+    float t1 = k ? TQ_M4[13] : TQ_M4[9];
+    k += cmp(t1) ? 2 : 0;
+    float t2 = (k == 0) ? TQ_M4[8] : (k == 2) ? TQ_M4[10] : (k == 4) ? TQ_M4[12] : TQ_M4[14];
+    k += cmp(t2) ? 1 : 0;
+    return pos ? (8 + k) : (7 - k);
+}
+template<> __device__ __forceinline__ int tq_nearest<3>(float v) {
+    bool pos = !(v < 0.0f);
+    float a = fabsf(v);
+    auto cmp = [&](float t) -> bool { return pos ? !(a < t) : (a > t); };
+    int k = cmp(TQ_M3[5]) ? 2 : 0;
+    float t1 = k ? TQ_M3[6] : TQ_M3[4];
+    k += cmp(t1) ? 1 : 0;
+    return pos ? (4 + k) : (3 - k);
+}
+template<> __device__ __forceinline__ int tq_nearest<2>(float v) {
+    bool pos = !(v < 0.0f);
+    float a = fabsf(v);
+    int k = (pos ? !(a < TQ_M2[2]) : (a > TQ_M2[2])) ? 1 : 0;
+    return pos ? (2 + k) : (1 - k);
+}
+#if STRATA_HIP
 template<> __device__ __forceinline__ float tq_centroid<4>(int q) { return TQ_C4[q]; }
-template<> __device__ __forceinline__ int tq_nearest<3>(float v) { int i=0; for(;i<7;i++) if(v<TQ_M3[i]) break; return i; }
 template<> __device__ __forceinline__ float tq_centroid<3>(int q) { return TQ_C3[q]; }
-template<> __device__ __forceinline__ int tq_nearest<2>(float v) { int i=0; for(;i<3;i++) if(v<TQ_M2[i]) break; return i; }
 template<> __device__ __forceinline__ float tq_centroid<2>(int q) { return TQ_C2[q]; }
+#else
+template<> __device__ __forceinline__ float tq_centroid<4>(int q) { return __ldg(&TQ_C4[q]); }
+template<> __device__ __forceinline__ float tq_centroid<3>(int q) { return __ldg(&TQ_C3[q]); }
+template<> __device__ __forceinline__ float tq_centroid<2>(int q) { float mag = (q == 0 || q == 3) ? 0.133462f : 0.039994f; return (q >= 2) ? mag : -mag; }
+#endif
 __device__ __forceinline__ float tq_flip(float x, unsigned b) { return __uint_as_float(__float_as_uint(x) ^ (b << 31)); }
 __device__ __forceinline__ unsigned tq_bits(const unsigned* s, int lane) { return s[lane >> 3] >> (4 * (lane & 7)); }
 __device__ __forceinline__ void tq_wht4(float4& v, int lane, bool inv) {
@@ -4307,17 +4341,27 @@ __device__ __forceinline__ float tq_group_sum(float cs, int g) {
 }
 template<int BITS> __device__ __forceinline__ void kv_put_tq(u16* c, size_t e, int hd, float x, float norm, bool active) {
     int q = tq_nearest<BITS>(x / norm);
-    unsigned nib = (unsigned)q;
-    unsigned pair = nib | (__shfl_xor_sync(0xffffffff, nib, 1) << 4);
     int we = e % hd;
     int w = we & 127;   // value within this 128-wide WHT group
     int g = we >> 7;    // WHT group within the head (0 when hd <= 128)
-    unsigned char* r = (unsigned char*)c + e / hd * (hd / 2 + hd / 16);
-    if (active && (we & 1) == 0) r[we / 2] = (unsigned char)pair;
-    // The reference stores norm / ||reconstructed centroids||; without it dequant is systematically low.
-    // Inactive lanes of a short head width still join the reduction but contribute no centroid energy.
-    float recon = sqrtf(tq_group_sum(active ? tq_centroid<BITS>(q) * tq_centroid<BITS>(q) : 0.f, g));
-    if (active && w == 0) *(u16*)(r + hd / 2 + 2 * g) = f2h(norm / fmaxf(recon, 1e-6f));
+    if constexpr (BITS == 2) {
+        unsigned q0 = (unsigned)q & 3u;
+        unsigned q1 = __shfl_xor_sync(0xffffffff, q0, 1);
+        unsigned q2 = __shfl_xor_sync(0xffffffff, q0, 2);
+        unsigned q3 = __shfl_xor_sync(0xffffffff, q0, 3);
+        unsigned packed = q0 | (q1 << 2) | (q2 << 4) | (q3 << 6);
+        unsigned char* r = (unsigned char*)c + e / hd * (hd / 4 + hd / 32);
+        if (active && (we & 3) == 0) r[we >> 2] = (unsigned char)packed;
+        float recon = sqrtf(tq_group_sum(active ? tq_centroid<BITS>(q) * tq_centroid<BITS>(q) : 0.f, g));
+        if (active && w == 0) *(u16*)(r + hd / 4 + 2 * g) = f2h(norm / fmaxf(recon, 1e-6f));
+    } else {
+        unsigned nib = (unsigned)q;
+        unsigned pair = nib | (__shfl_xor_sync(0xffffffff, nib, 1) << 4);
+        unsigned char* r = (unsigned char*)c + e / hd * (hd / 2 + hd / 16);
+        if (active && (we & 1) == 0) r[we / 2] = (unsigned char)pair;
+        float recon = sqrtf(tq_group_sum(active ? tq_centroid<BITS>(q) * tq_centroid<BITS>(q) : 0.f, g));
+        if (active && w == 0) *(u16*)(r + hd / 2 + 2 * g) = f2h(norm / fmaxf(recon, 1e-6f));
+    }
 }
 #endif
 __device__ __forceinline__ float warp_min(float v) {
@@ -4408,12 +4452,18 @@ extern "C" __global__ void __launch_bounds__(128) kv_store_turbo(const float* k,
     if constexpr (V_MODE >= 4) sv = sqrtf(block_sum(vq[t] * vq[t]));
     if constexpr (K_MODE >= 4 || V_MODE >= 4) {
         if (t < 32) {
-            float4 a = make_float4(kq[4*t], kq[4*t+1], kq[4*t+2], kq[4*t+3]);
-            float4 b = make_float4(vq[4*t], vq[4*t+1], vq[4*t+2], vq[4*t+3]);
-            if constexpr (K_MODE >= 4) tq_wht4(a, t, false);
-            if constexpr (V_MODE >= 4) tq_wht4(b, t, false);
-            kq[4*t]=a.x; kq[4*t+1]=a.y; kq[4*t+2]=a.z; kq[4*t+3]=a.w;
-            vq[4*t]=b.x; vq[4*t+1]=b.y; vq[4*t+2]=b.z; vq[4*t+3]=b.w;
+            if constexpr (K_MODE >= 4) {
+                float4 a = make_float4(kq[4*t], kq[4*t+1], kq[4*t+2], kq[4*t+3]);
+                tq_wht4(a, t, false);
+                kq[4*t]=a.x; kq[4*t+1]=a.y; kq[4*t+2]=a.z; kq[4*t+3]=a.w;
+            }
+        } else if (t < 64) {
+            if constexpr (V_MODE >= 4) {
+                int l = t - 32;
+                float4 b = make_float4(vq[4*l], vq[4*l+1], vq[4*l+2], vq[4*l+3]);
+                tq_wht4(b, l, false);
+                vq[4*l]=b.x; vq[4*l+1]=b.y; vq[4*l+2]=b.z; vq[4*l+3]=b.w;
+            }
         }
         __syncthreads();
     }
@@ -4543,36 +4593,157 @@ template <int PER> __device__ __forceinline__ void ldh_raw(const u16* p, unsigne
 }
 // PER consecutive cache values from value offset off (off a multiple of PER, PER <= 32) as f16 words, like ldh_raw.
 template <int M, int PER, int BITS = TQ_KBITS> __device__ __forceinline__ void ldkv(const u16* c, size_t off, int hd, unsigned* o) {
-    if constexpr (M >= 4) {
+    if constexpr (M >= 4 && BITS == 2) {
+        // True 2-bit packed TurboQuant (2.25 bit/val): register-only centroids, zero __ldg.
+        int we = off % hd;
+        const unsigned char* r = (const unsigned char*)c + off / hd * (hd / 4 + hd / 32);
+        float norm = h2f(*(const u16*)(r + hd / 4 + 2 * (we >> 7)));
+        unsigned c0 = f2h(-0.133462f * norm), c1 = f2h(-0.039994f * norm);
+        unsigned c2 = f2h(0.039994f * norm), c3 = f2h(0.133462f * norm);
+        auto pick2 = [&](unsigned q) -> unsigned {
+            unsigned lo = (q & 1u) ? c1 : c0, hi = (q & 1u) ? c3 : c2;
+            return (q & 2u) ? hi : lo;
+        };
+        auto pair2 = [&](unsigned nib) -> unsigned {
+            return pick2(nib & 3u) | (pick2((nib >> 2) & 3u) << 16);
+        };
+        const unsigned char* p = r + (we >> 2);
+        if constexpr (PER == 16) {
+            u32 v = *(const u32*)p;
+#pragma unroll 1
+            for (int k = 0; k < 4; k++) {
+                unsigned b = (v >> (8 * k)) & 0xffu;
+                o[2 * k] = pair2(b & 0xfu);
+                o[2 * k + 1] = pair2(b >> 4);
+            }
+        } else if constexpr (PER == 8) {
+            u32 v = *(const u16*)p;
+            o[0] = pair2(v & 0xfu);
+            o[1] = pair2((v >> 4) & 0xfu);
+            o[2] = pair2((v >> 8) & 0xfu);
+            o[3] = pair2((v >> 12) & 0xfu);
+        } else if constexpr (PER == 4) {
+            unsigned b = p[0];
+            o[0] = pair2(b & 0xfu);
+            o[1] = pair2(b >> 4);
+        } else {
+#pragma unroll 1
+            for (int i = 0; i < PER / 4; i++) {
+                unsigned b = p[i];
+                o[2 * i] = pair2(b & 0xfu);
+                o[2 * i + 1] = pair2(b >> 4);
+            }
+        }
+    } else if constexpr (M >= 4) {
         // Dequantize to the rotated domain; Q is rotated in attention, so no inverse here.
         int we = off % hd;
         const unsigned char* r = (const unsigned char*)c + off / hd * (hd / 2 + hd / 16);
         float norm = h2f(*(const u16*)(r + hd / 2 + 2 * (we >> 7)));
-        for (int i = 0; i < PER / 2; i++) {
-            unsigned b = r[we / 2 + i];
-            int q0 = b & 15, q1 = b >> 4;
-            o[i] = (unsigned)f2h(tq_centroid<BITS>(q0) * norm) | ((unsigned)f2h(tq_centroid<BITS>(q1) * norm) << 16);
+        auto deq_tq = [&](unsigned b) -> unsigned {
+            return (unsigned)f2h(tq_centroid<BITS>(b & 15u) * norm)
+                 | ((unsigned)f2h(tq_centroid<BITS>(b >> 4) * norm) << 16);
+        };
+        const unsigned char* p = r + (we >> 1);
+        if (PER == 16 && (hd & 127) == 0) {
+            uint2 v = *(const uint2*)p;
+#pragma unroll
+            for (int k = 0; k < 4; k++) o[k] = deq_tq((v.x >> (8 * k)) & 0xffu);
+#pragma unroll
+            for (int k = 0; k < 4; k++) o[4 + k] = deq_tq((v.y >> (8 * k)) & 0xffu);
+        } else if (PER % 8 == 0 && (hd & 63) == 0) {
+#pragma unroll
+            for (int c4 = 0; c4 < PER / 8; c4++) {
+                u32 v = ((const u32*)p)[c4];
+#pragma unroll
+                for (int k = 0; k < 4; k++) o[4 * c4 + k] = deq_tq((v >> (8 * k)) & 0xffu);
+            }
+        } else if (PER == 4 && (hd & 31) == 0) {
+            u32 v = *(const u16*)p;
+            o[0] = deq_tq(v & 0xffu); o[1] = deq_tq(v >> 8);
+        } else {
+#pragma unroll
+            for (int i = 0; i < PER / 2; i++) o[i] = deq_tq(p[i]);
         }
     } else if constexpr (M == 3) {
         int w = off % hd;
         const unsigned char* r = (const unsigned char*)c + off / hd * (3 * hd / 8);
+#if !STRATA_HIP
+        unsigned d2 = *(const u16*)(r + hd / 4 + 2 * (w / 32)) * 0x10001u;
+        unsigned m2 = *(const u16*)(r + hd / 4 + hd / 16 + 2 * (w / 32)) * 0x10001u;
+        auto pair2 = [&](unsigned nib) -> unsigned {
+            unsigned h = ((nib & 3u) | ((nib & 12u) << 14)) | 0x64006400u, res;
+            asm("sub.rn.f16x2 %0, %1, %2;" : "=r"(res) : "r"(h), "r"(0x64006400u));
+            asm("fma.rn.f16x2 %0, %1, %2, %3;" : "=r"(res) : "r"(res), "r"(d2), "r"(m2));
+            return res;
+        };
+#else
         float d = h2f(*(const u16*)(r + hd / 4 + 2 * (w / 32)));
         float mn = h2f(*(const u16*)(r + hd / 4 + hd / 16 + 2 * (w / 32)));
-        for (int i = 0; i < PER / 2; i++) {
-            int wi = w + 2 * i;
-            unsigned b = r[wi / 4];
-            int s = (b >> (2 * (wi & 2))) & 15;
-            int q0 = s & 3, q1 = s >> 2;
-            o[i] = (unsigned)f2h(fmaf((float)q0, d, mn)) | ((unsigned)f2h(fmaf((float)q1, d, mn)) << 16);
+        unsigned v0 = f2h(fmaf(0.0f, d, mn)), v1 = f2h(fmaf(1.0f, d, mn));
+        unsigned v2 = f2h(fmaf(2.0f, d, mn)), v3 = f2h(fmaf(3.0f, d, mn));
+        auto pick = [&](unsigned q) -> unsigned {
+            unsigned lo = (q & 1u) ? v1 : v0, hi = (q & 1u) ? v3 : v2;
+            return (q & 2u) ? hi : lo;
+        };
+        auto pair2 = [&](unsigned nib) -> unsigned {
+            return pick(nib & 3u) | (pick((nib >> 2) & 3u) << 16);
+        };
+#endif
+        const unsigned char* p = r + (w >> 2);
+        if constexpr (PER == 16) {
+            u32 v = *(const u32*)p;
+#pragma unroll
+            for (int i = 0; i < 8; i++) o[i] = pair2((v >> (4 * i)) & 15u);
+        } else if constexpr (PER == 8) {
+            u32 v = *(const u16*)p;
+#pragma unroll
+            for (int i = 0; i < 4; i++) o[i] = pair2((v >> (4 * i)) & 15u);
+        } else if constexpr (PER == 4) {
+            u32 v = p[0];
+            o[0] = pair2(v & 15u); o[1] = pair2(v >> 4);
+        } else {
+            u32 v = (p[0] >> (2 * (w & 2))) & 15u;
+            o[0] = pair2(v);
         }
     } else if constexpr (M == 2) {
         int w = off % hd;
         const unsigned char* r = (const unsigned char*)c + off / hd * (hd / 2 + hd / 16);
-        float d = h2f(*(const u16*)(r + hd / 2 + 2 * (w / 32)));
-        for (int i = 0; i < PER / 2; i++) {
-            unsigned b = r[w / 2 + i];
-            int q0 = (int)(b & 15u) - 8, q1 = (int)(b >> 4) - 8;
-            o[i] = (unsigned)f2h((float)q0 * d) | ((unsigned)f2h((float)q1 * d) << 16);
+        unsigned d2 = *(const u16*)(r + hd / 2 + 2 * (w / 32)) * 0x10001u;
+        auto deq4 = [&](unsigned b) -> unsigned {
+            unsigned h = ((b & 0x0Fu) | ((b & 0xF0u) << 12)) | 0x64006400u, res;
+#if STRATA_HIP
+            typedef _Float16 f16x2 __attribute__((ext_vector_type(2)));
+            unsigned c64 = 0x64086408u;
+            f16x2 hh = *(f16x2*)&h, cc = *(f16x2*)&c64, dd = *(f16x2*)&d2, rr;
+            rr[0] = (hh[0] - cc[0]) * dd[0];
+            rr[1] = (hh[1] - cc[1]) * dd[1];
+            res = *(unsigned*)&rr;
+#else
+            asm("sub.rn.f16x2 %0, %1, %2;" : "=r"(h) : "r"(h), "r"(0x64086408u));
+            asm("mul.rn.f16x2 %0, %1, %2;" : "=r"(res) : "r"(h), "r"(d2));
+#endif
+            return res;
+        };
+        const unsigned char* p = r + (w >> 1);
+        if (PER == 16 && (hd & 127) == 0) {
+            uint2 v = *(const uint2*)p;
+#pragma unroll
+            for (int k = 0; k < 4; k++) o[k] = deq4((v.x >> (8 * k)) & 0xffu);
+#pragma unroll
+            for (int k = 0; k < 4; k++) o[4 + k] = deq4((v.y >> (8 * k)) & 0xffu);
+        } else if (PER % 8 == 0 && (hd & 63) == 0) {
+#pragma unroll
+            for (int c4 = 0; c4 < PER / 8; c4++) {
+                u32 v = ((const u32*)p)[c4];
+#pragma unroll
+                for (int k = 0; k < 4; k++) o[4 * c4 + k] = deq4((v >> (8 * k)) & 0xffu);
+            }
+        } else if (PER == 4 && (hd & 31) == 0) {
+            u32 v = *(const u16*)p;
+            o[0] = deq4(v & 0xffu); o[1] = deq4(v >> 8);
+        } else {
+#pragma unroll
+            for (int i = 0; i < PER / 2; i++) o[i] = deq4(p[i]);
         }
     } else if constexpr (M == 1) {
         int w = off % hd;
@@ -4645,7 +4816,13 @@ __device__ __forceinline__ float rh(float x) { return h2f(f2h(x)); }
 
 // Scalar KV element load matching GLSL ldkv(): value w (0 <= w < hd) of cache row `row`, hd values a row.
 template <int M, int BITS = TQ_KBITS> __device__ __forceinline__ float ldkv1_at(const u16* c, size_t row, unsigned w, int hd) {
-    if constexpr (M >= 4) {
+    if constexpr (M >= 4 && BITS == 2) {
+        const unsigned char* r = (const unsigned char*)c + row * (hd / 4 + hd / 32);
+        float norm = h2f(*(const u16*)(r + hd / 4 + 2 * (w >> 7)));
+        unsigned b = r[w >> 2];
+        int q = (b >> (2 * (w & 3))) & 3;
+        return rh(tq_centroid<BITS>(q) * norm);
+    } else if constexpr (M >= 4) {
         const unsigned char* r = (const unsigned char*)c + row * (hd / 2 + hd / 16);
         float norm = h2f(*(const u16*)(r + hd / 2 + 2 * (w >> 7)));
         unsigned b = r[w / 2];
@@ -5655,7 +5832,7 @@ __device__ void attn_decode_t(const float* q, const u16* kc, const u16* vc, floa
     else if constexpr (CP) { cp(p0, 0, 3); cp(p0 + C, 1, 3); }
     __syncthreads();
     for (int c0 = p0, it = 0; c0 < p1; c0 += C, it++) {
-        unsigned kr[J][PER / 2], vr[J][PER / 2];
+        unsigned kr[J][PER / 2], vr[CP ? J : 1][PER / 2];
         // Two stages: groups commit as chunks 0 1 2 ..., so all but the newest gives this chunk. KV1 (one stage):
         // groups commit as K0 V0 K1 V1 ..., so all but the newest gives this chunk's K here and its V further down.
         // On sm_70 cp_async_wait is empty and each copy already happened in this lane's program order: no barrier.
@@ -5670,11 +5847,16 @@ __device__ void attn_decode_t(const float* q, const u16* kc, const u16* vc, floa
                 const u16* sk = kb + (((it % ST) * 2) * C + w * J + j) * hd + lane * PER;
                 ldh_raw<PER>(sk, kr[j]);
                 if constexpr (!KV1) ldh_raw<PER>(sk + C * hd, vr[j]);
+                for (int d = 0; d < PER / 2; d++) if (t >= p1) {
+                    kr[j][d] = 0;
+                    if constexpr (!KV1) vr[j][d] = 0;
+                }
             } else {
+                // Defer V load/dequant to the post-softmax accumulation loop for lossless Sparse V skip.
                 size_t r = ((size_t)cell(min(t, p1 - 1)) * nkv + g) * hd + lane * PER;
-                ldkv<K_MODE, PER, TQ_KBITS>(kc, r, hd, kr[j]); ldkv<V_MODE, PER, TQ_VBITS>(vc, r, hd, vr[j]);
+                ldkv<K_MODE, PER, TQ_KBITS>(kc, r, hd, kr[j]);
+                for (int d = 0; d < PER / 2; d++) if (t >= p1) kr[j][d] = 0;
             }
-            for (int d = 0; d < PER / 2; d++) if (t >= p1) kr[j][d] = vr[j][d] = 0;
         }
         if constexpr (KV1) {
             asm volatile("" ::: "memory");
@@ -5728,12 +5910,37 @@ __device__ void attn_decode_t(const float* q, const u16* kc, const u16* vc, floa
             for (int d = 0; d < PER; d++) acc[i][d] *= cs;
         }
 #pragma unroll
-        for (int j = 0; j < J; j++)
+        for (int j = 0; j < J; j++) {
+            // Lossless Sparse V dequant: all 32 lanes of warp w share KV position t = c0 + w * J + j.
+            // Skip V load, dequant, and FMA when t >= p1 or all G heads have post-softmax weight e < 1e-6f.
+            int t = c0 + w * J + j;
+            if (t >= p1) continue;
+            float ev[G];
+            bool skip = true;
 #pragma unroll
             for (int i = 0; i < G; i++) {
                 float e = ss[i][w * J + j];
-                for (int d = 0; d < PER; d++) acc[i][d] += e * hraw(vr[j], d);
+                ev[i] = e;
+                if (!(e < 1e-6f)) skip = false;
             }
+            if (__all_sync(0xffffffffu, skip)) continue;
+            float vf[PER];
+            if constexpr (CP) {
+#pragma unroll
+                for (int d = 0; d < PER; d++) vf[d] = hraw(vr[j], d);
+            } else {
+                unsigned vrj[PER / 2];
+                size_t r = ((size_t)cell(t) * nkv + g) * hd + lane * PER;
+                ldkv<V_MODE, PER, TQ_VBITS>(vc, r, hd, vrj);
+#pragma unroll
+                for (int d = 0; d < PER; d++) vf[d] = hraw(vrj, d);
+            }
+#pragma unroll
+            for (int i = 0; i < G; i++) {
+                float e = ev[i];
+                for (int d = 0; d < PER; d++) acc[i][d] += e * vf[d];
+            }
+        }
         __syncthreads();  // every lane has read buffer it%2 (lines above), so refilling it cannot clobber a live read
         if constexpr (CP && !KV1) cp(c0 + 2 * C, it % 2, 3);
     }
@@ -5884,10 +6091,16 @@ extern "C" __global__ void attn_merge(const float* part, const float* qg, float*
 // j < k gets the j-th expert's id and weight. The n <= 32 * TOPK_R logits stay in registers (lane holds
 // i = lane + 32 r).
 #define TOPK_R 16
-__device__ void topk_warp(const float* p, int n, int k, float extra_scale, int lane, int& id, float& w, int sigmoid) {
+__device__ void topk_warp(const float* p, int n, int k, float extra_scale, int lane, int& id, float& w, int sigmoid,
+                          const int* table = nullptr, float route_bias = 0.0f, int protect_j = 2) {
     float v[TOPK_R];
+    unsigned res_mask = 0u;
 #pragma unroll
-    for (int r = 0; r < TOPK_R; r++) { int i = lane + 32 * r; v[r] = i < n ? p[i] : -INFINITY; }
+    for (int r = 0; r < TOPK_R; r++) {
+        int i = lane + 32 * r;
+        v[r] = i < n ? p[i] : -INFINITY;
+        if (route_bias > 0.0f && table && i < n && table[i] >= 0) res_mask |= (1u << r);
+    }
     if (sigmoid) {
 #pragma unroll
         for (int r = 0; r < TOPK_R; r++) v[r] = 1.0f / (1.0f + expf(-v[r]));
@@ -5908,10 +6121,15 @@ __device__ void topk_warp(const float* p, int n, int k, float extra_scale, int l
     id = 0;
     for (int j = 0; j < k; j++) {
         // v >= 0, so its bits order like it; key = bits + 1 leaves 0 for "none". Max key, then the lowest index of it.
+        // Hardware-locality biased routing (selection/weight decoupled): add route_bias to GPU-resident experts
+        // only for j >= protect_j, then strictly recover the unbiased original probability v[r] for output weights.
+        float jb = (route_bias > 0.0f && j >= protect_j) ? route_bias : 0.0f;
         unsigned bk = 0, bi = 0xffffffffu;
 #pragma unroll
         for (int r = 0; r < TOPK_R; r++) {
-            unsigned i = lane + 32 * r, key = __float_as_uint(v[r]) + 1;
+            unsigned i = lane + 32 * r;
+            float vsel = (jb > 0.0f && ((res_mask >> r) & 1u)) ? (v[r] + jb) : v[r];
+            unsigned key = __float_as_uint(vsel) + 1;
             if (i < n && !(taken >> r & 1) && key > bk) { bk = key; bi = i; }
         }
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
@@ -5921,8 +6139,20 @@ __device__ void topk_warp(const float* p, int n, int k, float extra_scale, int l
         unsigned mk = __reduce_max_sync(0xffffffff, bk);
         bi = __reduce_min_sync(0xffffffff, bk == mk ? bi : 0xffffffffu);
 #endif
-        float bv = __uint_as_float(mk - 1);
-        if ((bi & 31) == lane) taken |= 1u << (bi >> 5);
+        float bv;
+        if (jb > 0.0f) {
+            float true_v = 0.0f;
+            if ((bi & 31) == lane) {
+                int rr = bi >> 5;
+#pragma unroll
+                for (int r = 0; r < TOPK_R; r++) if (r == rr) true_v = v[r];
+                taken |= 1u << rr;
+            }
+            bv = __shfl_sync(0xffffffffu, true_v, bi & 31);
+        } else {
+            bv = __uint_as_float(mk - 1);
+            if ((bi & 31) == lane) taken |= 1u << (bi >> 5);
+        }
         if (lane == j) { id = bi; mine = bv; }
         sum += bv;
     }
@@ -5951,7 +6181,8 @@ extern "C" __global__ void router_topk(const float* p, int n, int k, float extra
 // >= 2 leaves the CPU at least one expert, so the request and the combine's wait stay as they are.
 extern "C" __global__ void moe_route(const float* p, int n, int k, float extra_scale, const int* table, int* ids,
                                      float* wts, int* slots, float* wh, const float* h, unsigned int* mb, int nh,
-                                     int h_off, const int* step, int T, int* pid, int sigmoid, int* hid, int hmin) {
+                                     int h_off, const int* step, int T, int* pid, int sigmoid, int* hid, int hmin,
+                                     float route_bias, int protect_j) {
     __shared__ int miss;
     int lane = threadIdx.x & 31, kt = k * T;
     unsigned int seq = step[1];
@@ -5960,7 +6191,7 @@ extern "C" __global__ void moe_route(const float* p, int n, int k, float extra_s
     for (int t = threadIdx.x >> 5; t < T; t += blockDim.x >> 5) {
         int id;
         float w;
-        topk_warp(p + (size_t)t * n, n, k, extra_scale, lane, id, w, sigmoid);
+        topk_warp(p + (size_t)t * n, n, k, extra_scale, lane, id, w, sigmoid, table, route_bias, protect_j);
         int s = lane < k ? table[id] : 0;
         unsigned missed = __ballot_sync(0xffffffffu, lane < k && s < 0);
         int host = hid && hmin > 0 && __popc(missed) >= hmin ? 31 - __clz(missed) : -1;
@@ -6146,7 +6377,30 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
     ld(0, vs, vc);
 #endif
     for (int k0 = 0; k0 <= last; k0 += FA_BKL) {
+        constexpr unsigned VIS_MASK = (1u << (FA_BKL / 4)) - 1u;
+#if __CUDA_ARCH__ < 800 && GEMM_TC
+        int qp2[2][2];
+        unsigned vis2[2][2];
+#pragma unroll
+        for (int j = 0; j < 2; j++)
+#pragma unroll
+            for (int p2 = 0; p2 < 2; p2++) {
+                qp2[j][p2] = pos0 + q0 + warp * 16 + 8 * j + (t4 & 1) + 2 * p2 + 4 * (g >> 2);
+                vis2[j][p2] = VIS_MASK;
+            }
+        if (qm)
+            for (int j = 0; j < 2; j++)
+                for (int p2 = 0; p2 < 2; p2++)
+                    vis2[j][p2] = (qm[(size_t)(qp2[j][p2] - pos0) * mw + (k0 >> 7)] >> ((k0 >> 2) & 31)) & VIS_MASK;
+        bool skip = qm && !__any_sync(0xffffffff, (vis2[0][0] | vis2[0][1] | vis2[1][0] | vis2[1][1]) != 0);
+#else
+        unsigned vis[2] = {VIS_MASK, VIS_MASK};
+        if (qm)
+            for (int r = 0; r < 2; r++) vis[r] = (qm[(size_t)(qp[r] - pos0) * mw + (k0 >> 7)] >> ((k0 >> 2) & 31)) & VIS_MASK;
+        bool skip = qm && !__any_sync(0xffffffff, (vis[0] | vis[1]) != 0);
+#endif
 #if K_MODE > 0 || V_MODE > 0
+        if (qm && !__syncthreads_or(!skip)) continue;
         __syncthreads();
         // All of a thread's loads, then its stores: with q8 the dequant between them kept the compiler from
         // overlapping the loads. Rows past `last` load the row `last` and store zeros.
@@ -6168,30 +6422,6 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
         cp_async_wait<1>();  // sm_80+: this K tile, its V tile may still be in flight; sm_70: already copied here
 #endif
         __syncthreads();
-        // QSA: the tile's 8 blocks are bits (k0 >> 2) & 31 .. + 7 of one mask word per row. A warp whose 16 rows see
-        // none of them skips the tile (its keys would add exactly nothing).
-#if __CUDA_ARCH__ < 800 && GEMM_TC
-        // m8n8k4 query rows: the lane owns rows 8*j + (t & 1) + 2*p2 + 4*hi of the warp tile, so four `vis` words.
-        int qp2[2][2];
-        unsigned vis2[2][2];
-#pragma unroll
-        for (int j = 0; j < 2; j++)
-#pragma unroll
-            for (int p2 = 0; p2 < 2; p2++) {
-                qp2[j][p2] = pos0 + q0 + warp * 16 + 8 * j + (t4 & 1) + 2 * p2 + 4 * (g >> 2);
-                vis2[j][p2] = 0xff;
-            }
-        if (qm)
-            for (int j = 0; j < 2; j++)
-                for (int p2 = 0; p2 < 2; p2++)
-                    vis2[j][p2] = (qm[(size_t)(qp2[j][p2] - pos0) * mw + (k0 >> 7)] >> ((k0 >> 2) & 31)) & 0xff;
-        bool skip = qm && !__any_sync(0xffffffff, (vis2[0][0] | vis2[0][1] | vis2[1][0] | vis2[1][1]) != 0);
-#else
-        unsigned vis[2] = {0xff, 0xff};
-        if (qm)
-            for (int r = 0; r < 2; r++) vis[r] = (qm[(size_t)(qp[r] - pos0) * mw + (k0 >> 7)] >> ((k0 >> 2) & 31)) & 0xff;
-        bool skip = qm && !__any_sync(0xffffffff, (vis[0] | vis[1]) != 0);
-#endif
         float s[FA_BKL / 8][4] = {};
 #if GEMM_WMMA
         // Q K^T on the matrix cores: one 16-query x 16-key tile per instruction against the 16-half qs/ks rows, then
@@ -6309,7 +6539,7 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
                         for (int e = 0; e < 2; e++) {
                             float& v = s2[kg][j][4 * p4 + 2 * p2 + e];
                             int key = k0 + 8 * (4 * kg + c) + (t4 & 2) + 4 * p4 + e;
-                            if (key > qp2[j][p2] || (win > 0 && key + win <= qp2[j][p2]) || !((vis2[j][p2] >> ((key >> 2) & 7)) & 1)) v = -INFINITY;
+                            if (key > qp2[j][p2] || (win > 0 && key + win <= qp2[j][p2]) || !((vis2[j][p2] >> ((key - k0) >> 2)) & 1)) v = -INFINITY;
                             mx = fmaxf(mx, v);
                         }
                 mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, 2));
@@ -6353,7 +6583,7 @@ __device__ __forceinline__ void attn_prefill_t(const float* q, const u16* kc, co
         for (int nt = 0; nt < FA_BKL / 8; nt++)
             for (int e = 0; e < 4; e++) {
                 int key = k0 + nt * 8 + 2 * t4 + (e & 1), r = e >> 1;
-                if (key > qp[r] || (win > 0 && key + win <= qp[r]) || !((vis[r] >> ((key >> 2) & 7)) & 1)) s[nt][e] = -INFINITY;
+                if (key > qp[r] || (win > 0 && key + win <= qp[r]) || !((vis[r] >> ((key - k0) >> 2)) & 1)) s[nt][e] = -INFINITY;
                 mx[r] = fmaxf(mx[r], s[nt][e]);
             }
         float c[2], ms[2];

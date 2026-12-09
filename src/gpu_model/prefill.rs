@@ -9,11 +9,11 @@ use crate::expert_cache::{ExpertCache, MATS};
 use crate::model::Model;
 use crate::weights::Prefetch;
 
-/// Experts staged per group when a layer routes to experts outside the cache. Staging holds three groups.
-const STAGE: usize = 16;
+/// Experts staged per group when a layer routes to experts outside the cache (tuned for 4 GB VRAM).
+const STAGE: usize = 8;
 
-/// Number of staging sections rotated by the copy and compute pipeline.
-const STAGE_GROUPS: usize = 3;
+/// Number of staging sections rotated by the copy and compute pipeline (double-buffered).
+const STAGE_GROUPS: usize = 2;
 
 /// Pick whole experts by transfer and compute cost. Every miss saves one expert's
 /// weight transfer, and its CPU cost grows with the number of routed rows.
@@ -60,8 +60,13 @@ fn pack_expert_rows(off: &[usize], cpu: &[usize]) -> Vec<std::ops::Range<usize>>
 }
 
 fn adjust_cpu_frac(frac: f64, cpu: std::time::Duration, gpu: std::time::Duration) -> f64 {
-    const STEP: f64 = 0.02;
-    (frac + if cpu > gpu { -STEP } else { STEP }).clamp(STEP, 1.0)
+    let c = cpu.as_secs_f64();
+    let g = gpu.as_secs_f64();
+    let tot = c + g;
+    if tot <= 1e-9 { return frac; }
+    let err = (g - c) / tot;
+    let step = (0.25 * err).clamp(-0.15, 0.15);
+    (frac + step).clamp(0.02, 1.0)
 }
 
 /// Float offsets into the scratch slab (each region holds `chunk` rows). Mixer and FFN regions alias, and so do the
@@ -520,7 +525,10 @@ impl GpuModel<'_> {
         let mut pending_timing: Option<(Box<dyn crate::backend::DeviceTimer>, std::time::Duration)> = None;
         let model = self.m;
         let plan_early = |cache: &ExpertCache, il: usize, t: usize, frac: f64, utilization: f64, predicted: bool| {
-            if !early_enabled || il >= c.n_layer || t * c.n_expert_used < 4 * c.n_expert {
+            let p_hit = if c.n_expert > 0 {
+                1.0 - (1.0 - (c.n_expert_used as f64 / c.n_expert as f64).min(1.0)).powi(t as i32)
+            } else { 0.0 };
+            if !early_enabled || il >= c.n_layer || t * c.n_expert_used < 4 * c.n_expert || p_hit < 0.85 {
                 return Vec::new();
             }
             if cache.layer(il).is_none() { return Vec::new(); }

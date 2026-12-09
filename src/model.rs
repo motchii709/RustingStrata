@@ -53,8 +53,92 @@ impl Model<'_> {
     }
 }
 
+/// Lightweight RAM-resident quantized PLE row cache with Clock-2bit (SIEVE) eviction.
+/// Stores raw quantized row bytes in a flat `Vec<u8>` arena keyed by `row_idx` (`u64::MAX` = empty).
+struct PleCache {
+    row_bytes: usize,
+    cap: usize,
+    arena: Vec<u8>,
+    keys: Vec<u64>,
+    freq: Vec<u8>,
+    index: HashMap<u64, usize>,
+    hand: usize,
+}
+
+impl PleCache {
+    fn new(row_bytes: usize, mb: usize) -> Option<Self> {
+        if mb == 0 || row_bytes == 0 {
+            return None;
+        }
+        let budget = mb.saturating_mul(1024 * 1024);
+        let cap = budget / row_bytes;
+        if cap == 0 {
+            return None;
+        }
+        Some(Self {
+            row_bytes,
+            cap,
+            arena: vec![0u8; cap * row_bytes],
+            keys: vec![u64::MAX; cap],
+            freq: vec![0u8; cap],
+            index: HashMap::with_capacity(cap),
+            hand: 0,
+        })
+    }
+
+    fn get(&mut self, row_idx: u64) -> Option<&[u8]> {
+        let &slot = self.index.get(&row_idx)?;
+        if self.freq[slot] < 3 {
+            self.freq[slot] += 1;
+        }
+        let off = slot * self.row_bytes;
+        Some(&self.arena[off..off + self.row_bytes])
+    }
+
+    fn insert(&mut self, row_idx: u64, bytes: &[u8]) {
+        if row_idx == u64::MAX || bytes.len() != self.row_bytes || self.cap == 0 {
+            return;
+        }
+        if let Some(&slot) = self.index.get(&row_idx) {
+            if self.freq[slot] < 3 {
+                self.freq[slot] += 1;
+            }
+            return;
+        }
+        let slot = loop {
+            let idx = self.hand;
+            self.hand += 1;
+            if self.hand >= self.cap {
+                self.hand = 0;
+            }
+            if self.keys[idx] == u64::MAX {
+                break idx;
+            }
+            if self.freq[idx] == 0 {
+                let old_key = self.keys[idx];
+                self.index.remove(&old_key);
+                break idx;
+            }
+            self.freq[idx] -= 1;
+        };
+        let off = slot * self.row_bytes;
+        self.arena[off..off + self.row_bytes].copy_from_slice(bytes);
+        self.keys[slot] = row_idx;
+        self.freq[slot] = 1;
+        self.index.insert(row_idx, slot);
+    }
+}
+
 /// qwen4exp per-layer embedding (PLE): n-gram hash constants from the GGUF.
-struct Ple { mult: Vec<u64>, off: Vec<u64>, vocab: Vec<u64>, eos: i64, heads_per_ngram: usize, direct: Option<crate::weights::DirectRows> }
+struct Ple {
+    mult: Vec<u64>,
+    off: Vec<u64>,
+    vocab: Vec<u64>,
+    eos: i64,
+    heads_per_ngram: usize,
+    direct: Option<crate::weights::DirectRows>,
+    cache: Option<std::sync::Mutex<PleCache>>,
+}
 
 // PLE geometry, checked against the GGUF at load: n-grams up to 3 tokens, `heads_per_ngram` hash heads per n-gram order,
 // a 4-tap causal conv dilated by the n-gram size, so it reads rows t-9, t-6, t-3, t.
@@ -412,11 +496,21 @@ impl<'a> Model<'a> {
             anyhow::ensure!(int("ngram_size")? == PLE_NGRAM as u64 && heads_per_ngram > 0
                 && int("conv_kernel")? == PLE_KERNEL as u64, "unsupported PLE geometry");
             let t = w.get("per_layer_token_embd.weight")?;
+            let row_bytes = t.row_bytes();
             let direct = g.tensors.get("per_layer_token_embd.weight").and_then(|i| {
                 let (f, at) = g.file_of(i);
-                crate::weights::DirectRows::open(f, at, t.row_bytes())
+                crate::weights::DirectRows::open(f, at, row_bytes)
             });
-            let ple = Ple { mult: arr("layer_multipliers")?, off: arr("head_offsets")?, vocab: arr("head_vocab_sizes")?, eos: int("eos_token_id")? as i64, heads_per_ngram, direct };
+            let cache_mb = std::env::var("STRATA_PLE_CACHE_MB")
+                .ok()
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .unwrap_or(32);
+            let cache = PleCache::new(row_bytes, cache_mb).map(std::sync::Mutex::new);
+            if let Some(ref mtx) = cache {
+                let cap = mtx.lock().unwrap_or_else(|err| err.into_inner()).cap;
+                crate::say!("PLE row cache: {cache_mb} MiB ({cap} rows x {row_bytes} B, Clock-2bit)");
+            }
+            let ple = Ple { mult: arr("layer_multipliers")?, off: arr("head_offsets")?, vocab: arr("head_vocab_sizes")?, eos: int("eos_token_id")? as i64, heads_per_ngram, direct, cache };
             let heads = (PLE_NGRAM - 1) * heads_per_ngram;
             anyhow::ensure!(ple.mult.len() == PLE_NGRAM && ple.off.len() == heads && ple.vocab.len() == heads
                 && ple.vocab.iter().all(|&v| v > 0) && heads * cfg.n_embd_ple == cfg.n_embd, "bad PLE metadata");
@@ -447,7 +541,19 @@ impl<'a> Model<'a> {
         // Baking makes each target an F32 copy, which the fast CPU path then reads through the float kernel (Ternary
         // Bonsai with a 48-site rank-1 adapter: about 2 GB a token, 1 tok/s). There the delta is added at run time
         // to the quantized product instead; the reference path and the GPU upload keep the baked tensors.
-        if !self.fast_matvec { return self.w.bake_lora(&self.loras); }
+        if !self.fast_matvec {
+            self.w.bake_lora(&self.loras)?;
+            // If all LoRA adapters were baked into `self.w` (no unbaked `ffn_down_exps.weight` runtime adapters),
+            // clear `self.loras` so LoRA-free fast paths (CUDA Graphs, fused CPU MoE, chunked prefill) unlock
+            // automatically with bit-identical baked weights and zero runtime LoRA overhead.
+            if !self.loras.is_empty()
+                && !self.loras.iter().any(|l| l.entries.keys().any(|n| n.ends_with("ffn_down_exps.weight")))
+            {
+                crate::say!("lora: all adapters baked into weights (0 runtime expert LoRAs); unlocking full LoRA-free fast paths");
+                self.loras.clear();
+            }
+            return Ok(());
+        }
         for lora in &self.loras {
             for (name, e) in &lora.entries {
                 if name.ends_with("ffn_down_exps.weight") { continue; }
@@ -737,15 +843,32 @@ impl<'a> Model<'a> {
         let rows = self.ple_rows(prev, token);
         if rows.is_empty() { return Vec::new() }
         let (table, d) = (self.w.get("per_layer_token_embd.weight").unwrap(), self.cfg.n_embd_ple);
+        let rb = table.row_bytes();
         let mut emb = vec![0f32; self.cfg.n_embd];
         let direct = self.ple.as_ref().and_then(|p| p.direct.as_ref());
-        // ponytail: no row cache; each token reads its 16 rows from the drive. Cache hot rows if a drive is too slow.
+        let cache = self.ple.as_ref().and_then(|p| p.cache.as_ref());
         let mut buf = Vec::new();
         for (r, e) in rows.into_iter().zip(emb.chunks_exact_mut(d)) {
-            match direct.map(|f| f.read(r as usize, &mut buf)) {
-                Some(Ok(b)) => table.row_of(b, e),
-                Some(Err(err)) => { crate::say!("PLE row {r}: {err}; read through the map"); table.row(r as usize, e) }
-                None => table.row(r as usize, e),
+            if let Some(cache_mtx) = cache {
+                let mut guard = cache_mtx.lock().unwrap_or_else(|err| err.into_inner());
+                if let Some(cached) = guard.get(r) {
+                    table.row_of(cached, e);
+                    continue;
+                }
+            }
+            let r_usize = r as usize;
+            let raw: &[u8] = match direct.map(|f| f.read(r_usize, &mut buf)) {
+                Some(Ok(b)) => b,
+                Some(Err(err)) => {
+                    crate::say!("PLE row {r}: {err}; read through the map");
+                    &table.data[r_usize * rb..(r_usize + 1) * rb]
+                }
+                None => &table.data[r_usize * rb..(r_usize + 1) * rb],
+            };
+            table.row_of(raw, e);
+            if let Some(cache_mtx) = cache {
+                let mut guard = cache_mtx.lock().unwrap_or_else(|err| err.into_inner());
+                guard.insert(r, raw);
             }
         }
         emb

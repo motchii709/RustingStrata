@@ -40,40 +40,279 @@ pub fn set_tail_skip(rank: usize) { TAIL_SKIP.store(rank, Ordering::Relaxed); }
 /// dropped when its expert's best rank over the request's tokens is `rank` or lower (0-based within the token, by
 /// weight, ties by position): in a verify window an expert one token needs runs for all of them. GPU picks, and every
 /// pick at `rank` 0, are kept.
-pub fn tail_keep(v: &[u32], kt: usize, k: usize, rank: usize) -> Vec<bool> {
-    let mut keep = vec![true; kt];
-    if rank == 0 { return keep; }
+static CED_THETA_ONCE: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+fn ced_theta() -> f32 {
+    *CED_THETA_ONCE.get_or_init(|| {
+        let th = std::env::var("STRATA_CED_THETA").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
+        if th > 0.0 {
+            crate::say!("STRATA_CED_THETA: enabled (theta={:.4}, native-weight CED-MoE prefix-relative skipping)", th);
+        }
+        th
+    })
+}
+
+static CED_UNPINNED_THETA_ONCE: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+fn ced_unpinned_theta() -> f32 {
+    *CED_UNPINNED_THETA_ONCE.get_or_init(|| {
+        let th = std::env::var("STRATA_CED_UNPINNED_THETA").ok().and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
+        if th > 0.0 {
+            crate::say!("STRATA_CED_UNPINNED_THETA: enabled (unpinned_theta={:.4}, 2-tier Pinned/Unpinned CED-MoE)", th);
+        }
+        th
+    })
+}
+
+pub fn tail_keep_into(v: &[u32], kt: usize, k: usize, rank: usize, keep: &mut Vec<bool>) {
+    tail_keep_into_2tier(v, kt, k, rank, keep, |_| true);
+}
+
+pub fn tail_keep_into_2tier<F: Fn(usize) -> bool>(v: &[u32], kt: usize, k: usize, rank: usize, keep: &mut Vec<bool>, is_pinned: F) {
+    keep.clear();
+    keep.resize(kt, true);
+    let theta_pin = ced_theta();
+    let theta_unpin = ced_unpinned_theta().max(theta_pin);
+    if rank == 0 && theta_pin <= 0.0 && theta_unpin <= 0.0 { return; }
+    let use_2tier = theta_unpin > theta_pin;
     let w = |j: usize| f32::from_bits(v[kt + j]);
     let cpu = |j: usize| v[2 * kt + j] as i32 == -1;
-    let rank_of = |j: usize| { let t0 = j / k * k; (t0..t0 + k).filter(|&i| w(i) > w(j) || (w(i) == w(j) && i < j)).count() };
-    let mut best = std::collections::HashMap::<u32, usize>::new();
-    for j in (0..kt).filter(|&j| cpu(j)) {
-        let r = rank_of(j);
-        best.entry(v[j]).and_modify(|b| *b = (*b).min(r)).or_insert(r);
+    let nt = kt / k;
+
+    // Step 1: per-token rank + optional 2-tier CED-MoE prefix-relative threshold (w_sorted[r] / sum_{i<=r} w_sorted[i] > theta)
+    // Always keeps rank 0 and all GPU hits; preserves native top-k weights without renormalization.
+    let mut tok_keep = [true; 128];
+    let mut order = [0usize; 32];
+    for t in 0..nt {
+        let t0 = t * k;
+        let kk = k.min(32);
+        for i in 0..kk { order[i] = t0 + i; }
+        // Insertion sort descending by weight (ties by index)
+        for i in 1..kk {
+            let cur = order[i];
+            let wc = w(cur);
+            let mut p = i;
+            while p > 0 {
+                let prev = order[p - 1];
+                let wp = w(prev);
+                if wp < wc || (wp == wc && prev > cur) {
+                    order[p] = prev;
+                    p -= 1;
+                } else {
+                    break;
+                }
+            }
+            order[p] = cur;
+        }
+        let mut prefix_sum = 0.0f32;
+        for r in 0..kk {
+            let j = order[r];
+            let wj = w(j);
+            prefix_sum += wj;
+            if cpu(j) && j < 128 {
+                let rank_ok = rank == 0 || r < rank;
+                let th = if use_2tier && !is_pinned(v[j] as usize) { theta_unpin } else { theta_pin };
+                let ced_ok = th <= 0.0 || r == 0 || (prefix_sum > 0.0 && (wj / prefix_sum) > th);
+                tok_keep[j] = rank_ok && ced_ok;
+            }
+        }
     }
-    for j in (0..kt).filter(|&j| cpu(j)) { keep[j] = best[&v[j]] < rank; }
+    // If an expert is kept by ANY token in a multi-token verify window, keep it for all tokens (zero extra DRAM read).
+    for j in (0..kt).filter(|&j| cpu(j)) {
+        if j < 128 && !tok_keep[j] {
+            let eid = v[j];
+            let kept_elsewhere = (0..kt).any(|m| m < 128 && cpu(m) && v[m] == eid && tok_keep[m]);
+            keep[j] = kept_elsewhere;
+        }
+    }
+}
+
+pub fn tail_keep(v: &[u32], kt: usize, k: usize, rank: usize) -> Vec<bool> {
+    let mut keep = Vec::with_capacity(kt);
+    tail_keep_into(v, kt, k, rank, &mut keep);
     keep
 }
 
-/// `tail_keep` with the rank in effect, counting the CPU picks it sees and drops.
-pub(crate) fn tail_select(v: &[u32], kt: usize, k: usize) -> Vec<bool> {
+pub(crate) fn tail_select_into_2tier<F: Fn(usize) -> bool>(v: &[u32], kt: usize, k: usize, keep: &mut Vec<bool>, is_pinned: F) {
     let rank = TAIL_SKIP.load(Ordering::Relaxed);
-    let keep = tail_keep(v, kt, k, rank);
-    if rank > 0 {
+    tail_keep_into_2tier(v, kt, k, rank, keep, is_pinned);
+    if rank > 0 || ced_theta() > 0.0 || ced_unpinned_theta() > 0.0 {
         let cpu = (0..kt).filter(|&j| v[2 * kt + j] as i32 == -1);
         let (picks, dropped) = cpu.fold((0, 0), |(p, d), j| (p + 1, d + u64::from(!keep[j])));
         TAIL_PICKS.fetch_add(picks, Ordering::Relaxed);
         TAIL_DROPPED.fetch_add(dropped, Ordering::Relaxed);
     }
+}
+
+pub(crate) fn tail_select_into(v: &[u32], kt: usize, k: usize, keep: &mut Vec<bool>) {
+    tail_select_into_2tier(v, kt, k, keep, |_| true);
+}
+
+pub(crate) fn tail_select(v: &[u32], kt: usize, k: usize) -> Vec<bool> {
+    let mut keep = Vec::with_capacity(kt);
+    tail_select_into(v, kt, k, &mut keep);
     keep
 }
 
-/// Token `t`'s CPU picks that run, as (expert, weight), and whether it had any CPU pick at all. A token whose CPU
-/// picks were all dropped still needs its result written, as zeros: the combine adds it whenever a slot missed.
+fn cpu_picks_into(v: &[u32], kt: usize, k: usize, t: usize, keep: &[bool], out: &mut Vec<(usize, f32)>) -> bool {
+    out.clear();
+    let mut any = false;
+    for j in t * k..(t + 1) * k {
+        if v[2 * kt + j] as i32 == -1 {
+            any = true;
+            if keep[j] {
+                out.push((v[j] as usize, f32::from_bits(v[kt + j])));
+            }
+        }
+    }
+    any
+}
+
+
+fn rt_sched_enabled() -> bool {
+    std::env::var_os("STRATA_NO_RT_SCHED").is_none()
+}
+
+fn boost_rt_process() {
+    #[cfg(windows)]
+    if rt_sched_enabled() {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentProcess() -> isize;
+            fn SetPriorityClass(h_process: isize, dw_priority_class: u32) -> i32;
+        }
+        #[link(name = "winmm")]
+        unsafe extern "system" {
+            fn timeBeginPeriod(u_period: u32) -> u32;
+        }
+        unsafe {
+            // ABOVE_NORMAL_PRIORITY_CLASS (0x8000): preserves decode wake-up speed without starving OS/MCP during long prefills.
+            let ok = SetPriorityClass(GetCurrentProcess(), 0x0000_8000);
+            let tr = timeBeginPeriod(1);
+            crate::say!("STRATA_RT_SCHED: ABOVE_NORMAL_PRIORITY_CLASS={} timeBeginPeriod(1)={}", ok != 0, tr == 0);
+        }
+    }
+}
+
+fn boost_rt_thread() {
+    #[cfg(windows)]
+    if rt_sched_enabled() {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentThread() -> isize;
+            fn SetThreadPriority(h_thread: isize, n_priority: i32) -> i32;
+            fn LoadLibraryA(name: *const u8) -> isize;
+            fn GetProcAddress(module: isize, name: *const u8) -> *const std::ffi::c_void;
+        }
+        unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), 2);
+            let avrt = LoadLibraryA(b"avrt.dll\0".as_ptr());
+            if avrt != 0 {
+                let p = GetProcAddress(avrt, b"AvSetMmThreadCharacteristicsW\0".as_ptr());
+                if !p.is_null() {
+                    let f: extern "system" fn(*const u16, *mut u32) -> isize = std::mem::transmute(p);
+                    let task_name: [u16; 6] = [b'G' as u16, b'a' as u16, b'm' as u16, b'e' as u16, b's' as u16, 0];
+                    let mut idx: u32 = 0;
+                    let _ = f(task_name.as_ptr(), &mut idx);
+                }
+            }
+        }
+    }
+}
+
+/// R3-06 OMTP-172K: Zero-VRAM Online Markov 1-Layer-Ahead Expert Prefetcher (~160 KB RAM).
+struct Omtp172k {
+    n_layer: usize,
+    n_expert: usize,
+    top_k: usize,
+    table: Vec<(u16, u16)>,
+    prev_il: Option<usize>,
+    prev_experts: Vec<usize>,
+    scores: Vec<(u16, u32)>,
+}
+
+impl Omtp172k {
+    fn new(n_layer: usize, n_expert: usize) -> Self {
+        let top_k = std::env::var("STRATA_OMTP_TOPK")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(6);
+        let len = if top_k > 0 { n_layer.saturating_mul(n_expert).saturating_mul(4) } else { 0 };
+        if top_k > 0 {
+            crate::say!("STRATA_OMTP_172K: enabled (top_k={}, table={} KB)", top_k, (len * 4) / 1024);
+        }
+        Self {
+            n_layer,
+            n_expert,
+            top_k,
+            table: vec![(u16::MAX, 0); len],
+            prev_il: None,
+            prev_experts: Vec::with_capacity(32),
+            scores: Vec::with_capacity(64),
+        }
+    }
+
+    fn observe_and_predict(&mut self, il: usize, curr: &[usize], out: &mut Vec<usize>) {
+        out.clear();
+        if self.top_k == 0 || self.table.is_empty() || il >= self.n_layer {
+            return;
+        }
+        if let Some(pil) = self.prev_il {
+            if il == pil + 1 && pil < self.n_layer {
+                for &pe in &self.prev_experts {
+                    if pe >= self.n_expert { continue; }
+                    let base = (pil * self.n_expert + pe) * 4;
+                    for &ce in curr {
+                        if ce >= self.n_expert { continue; }
+                        let ce16 = ce as u16;
+                        let slots = &mut self.table[base..base + 4];
+                        if let Some(s) = slots.iter_mut().find(|s| s.0 == ce16) {
+                            s.1 = s.1.saturating_add(1);
+                            if s.1 > 4096 {
+                                for x in slots.iter_mut() { x.1 >>= 1; }
+                            }
+                        } else if let Some(s) = slots.iter_mut().find(|s| s.0 == u16::MAX) {
+                            *s = (ce16, 1);
+                        } else {
+                            let mut min_i = 0usize;
+                            for k in 1..4 {
+                                if slots[k].1 < slots[min_i].1 { min_i = k; }
+                            }
+                            slots[min_i] = (ce16, slots[min_i].1.saturating_add(1));
+                        }
+                    }
+                }
+            }
+        }
+        self.prev_il = Some(il);
+        self.prev_experts.clear();
+        self.prev_experts.extend_from_slice(curr);
+
+        if il + 1 >= self.n_layer { return; }
+        self.scores.clear();
+        for &ce in curr {
+            if ce >= self.n_expert { continue; }
+            let base = (il * self.n_expert + ce) * 4;
+            for &(ne, cnt) in &self.table[base..base + 4] {
+                if ne == u16::MAX || cnt == 0 { continue; }
+                if let Some(entry) = self.scores.iter_mut().find(|x| x.0 == ne) {
+                    entry.1 += cnt as u32;
+                } else {
+                    self.scores.push((ne, cnt as u32));
+                }
+            }
+        }
+        if self.scores.is_empty() { return; }
+        self.scores.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+        for &(ne, _) in self.scores.iter().take(self.top_k) {
+            out.push(ne as usize);
+        }
+    }
+}
+
+#[cfg(test)]
 fn cpu_picks(v: &[u32], kt: usize, k: usize, t: usize, keep: &[bool]) -> (Vec<(usize, f32)>, bool) {
-    let cpu = |j: usize| v[2 * kt + j] as i32 == -1;
-    let sel = (t * k..(t + 1) * k).filter(|&j| cpu(j) && keep[j]).map(|j| (v[j] as usize, f32::from_bits(v[kt + j]))).collect();
-    (sel, (t * k..(t + 1) * k).any(cpu))
+    let mut sel = Vec::new();
+    let any = cpu_picks_into(v, kt, k, t, keep, &mut sel);
+    (sel, any)
 }
 
 /// The end-of-run line for `--tail-skip`, when it was on and the CPU had experts to run.
@@ -93,12 +332,35 @@ impl Mailbox {
     }
 }
 
+
+#[cfg(windows)]
+fn pin_zen3_physical_core(idx: usize) {
+    if std::env::var_os("STRATA_NO_AFFINITY").is_some() { return; }
+    use std::ffi::c_void;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentThread() -> *mut c_void;
+        fn SetThreadAffinityMask(hThread: *mut c_void, dwThreadAffinityMask: usize) -> usize;
+    }
+    // Spread threads across physical cores first (even logical IDs 0,2,4,6,8,10 on 6C/12T Zen 3),
+    // then odd SMT siblings only if threads > 6.
+    let n_phys = (std::thread::available_parallelism().map(|n| n.get()).unwrap_or(12) / 2).max(1);
+    let logical = if idx < n_phys { idx * 2 } else { ((idx - n_phys) % n_phys) * 2 + 1 };
+    if logical < usize::BITS as usize {
+        unsafe { let _ = SetThreadAffinityMask(GetCurrentThread(), 1usize << logical); }
+    }
+}
+
+#[cfg(not(windows))]
+fn pin_zen3_physical_core(_idx: usize) {}
+
 pub struct CpuWorker {
     _mem: Buf,
     host: usize,
     /// Device address of the mailboxes (layer `il` at `dev + 4 * il * layout.stride`).
     pub dev: u64,
     pub layout: Mailbox,
+    is_cuda_wb: bool,
     seq: u32,
     layers: Vec<usize>,
     tx: Option<mpsc::Sender<u32>>,
@@ -115,6 +377,7 @@ impl CpuWorker {
         let len = layout.stride * moe_layers.iter().max().map_or(0, |&il| il + 1);
         let (mem, host) = gpu.host_mailbox(len)?;
         let (host, dev) = (host as usize, mem.addr());
+        let is_cuda_wb = gpu.name() == "cuda";
 
         let (tx, rx) = mpsc::channel::<u32>();
         let (stop, busy_ns) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicU64::new(0)));
@@ -131,25 +394,34 @@ impl CpuWorker {
         let mut threads = rayon::current_num_threads();
         let cores = if m.w.g.moe.pin { pin_cores(threads.min(n_cores().saturating_sub(1)).max(1)) } else { None };
         if let Some(c) = &cores { threads = c.len(); pin_host(); }
+        boost_rt_process();
         let pool = rayon::ThreadPoolBuilder::new().num_threads(threads)
             .thread_name(|i| format!("strata-experts-{i}"))
-            .start_handler(move |i| if let Some(c) = cores.as_ref().and_then(|c| c.get(i)) { pin_to(*c) })
-            .build()?;
+            .start_handler(move |i| {
+                if let Some(c) = cores.as_ref().and_then(|c| c.get(i)) { pin_to(*c) }
+                boost_rt_thread();
+            })
+            .start_handler(|idx| pin_zen3_physical_core(idx)).start_handler(|idx| pin_zen3_physical_core(idx)).build()?;
+        let pre_outer = (!crate::weights::fits_ram()).then(crate::weights::Prefetch::start);
         let thread = std::thread::Builder::new().name("strata-cpu-experts".into()).spawn(move || pool.install(move || {
             let m = unsafe { &*(mp as *const Model) };
-            // Missed experts not in the page cache are read from the drive: reading all of a layer's ahead keeps
-            // the reads in flight together instead of one page fault at a time per compute thread.
-            // Not when the model fits in RAM (the preload keeps it in the page cache): the thread's madvise calls then
-            // only take CPU time from the expert threads, a core of the pinned pool (it inherits a pool thread's pin).
-            let pre = (!crate::weights::fits_ram()).then(crate::weights::Prefetch::start);
+            let pre = pre_outer;
             let fused_enabled = !m.w.g.moe.no_fused;
             let fused: Vec<bool> = (0..=moe_layers.iter().copied().max().unwrap_or(0))
                 .map(|il| fused_enabled && crate::cpu_moe::fused_experts_supported(m, il)).collect();
             let mut decode_scratch = crate::cpu_moe::DecodeExpertScratch::new();
-            let mut route_words = Vec::new();
-            let mut selected = Vec::new();
-            let mut hidden_words = vec![0; m.cfg.n_embd];
-            let mut hidden = vec![0.0; m.cfg.n_embd];
+            let mut route_words = if is_cuda_wb { Vec::new() } else { Vec::with_capacity((3 * TMAX * lay.k).next_multiple_of(4)) };
+            let mut keep_buf = Vec::with_capacity(TMAX * lay.k);
+            let mut missed_buf = Vec::with_capacity(TMAX * lay.k);
+            let mut omtp = Omtp172k::new(m.cfg.n_layer, m.cfg.n_expert);
+            let mut omtp_pred: Vec<usize> = Vec::with_capacity(16);
+            let mut curr_routed: Vec<usize> = Vec::with_capacity(TMAX * lay.k);
+            let mut selected = Vec::with_capacity(lay.k);
+            let mut hidden_words = if is_cuda_wb { Vec::new() } else { vec![0u32; m.cfg.n_embd] };
+            let mut hidden = if is_cuda_wb { Vec::new() } else { vec![0.0f32; m.cfg.n_embd] };
+            let mut hs_pool: Vec<Vec<f32>> = (0..TMAX).map(|_| vec![0.0f32; m.cfg.n_embd]).collect();
+            let mut sels_pool: Vec<Vec<(usize, f32)>> = (0..TMAX).map(|_| Vec::with_capacity(lay.k)).collect();
+            let mut rows_buf: Vec<usize> = Vec::with_capacity(TMAX);
             let w = |i: usize| host as *mut u32 as usize + 4 * i;
             while let Ok(seq) = rx.recv() {
                 for &il in &moe_layers {
@@ -161,79 +433,142 @@ impl CpuWorker {
                     let skip = || unsafe { at(SKIP).read_volatile() };
                     let Some(r) = wait_req_hot(seq, req, skip, &st) else { return };
                     if r != seq { continue; }
-                    // mfence: loads of write-combining memory (the Vulkan BAR mailbox) are weakly ordered, so an
-                    // acquire fence (no instruction on x86) would not keep them after the REQ load.
-                    fence(Ordering::SeqCst);
+                    if is_cuda_wb {
+                        // CUDA host_mailbox is cacheable WB pinned memory: Acquire orders subsequent
+                        // mailbox loads after REQ without an mfence on x86 TSO.
+                        fence(Ordering::Acquire);
+                    } else {
+                        // mfence: loads of write-combining memory (the Vulkan BAR mailbox) are weakly ordered, so an
+                        // acquire fence (no instruction on x86) would not keep them after the REQ load.
+                        fence(Ordering::SeqCst);
+                    }
                     let t0 = Instant::now();
                     let rd = |o: usize| unsafe { at(o).read_volatile() };
                     let nt = (rd(NTOK) as usize).clamp(1, TMAX);
                     let (k, kt, n) = (lay.k, lay.k * nt, lay.n);
-                    // Bulk streaming reads, as in `routing`: plain loads of the Vulkan BAR mailbox are each an
-                    // uncached read (~130 us for one activation).
-                    route_words.resize((3 * kt).next_multiple_of(4), 0);
-                    unsafe { read_wc(at(IDS), &mut route_words) };
-                    let v = &route_words;
-                    let keep = tail_select(v, kt, k);
-                    // Slot -1: the CPU's (-2: the GPU reads it from host memory, the host share; >= 0: in VRAM).
+                    let v: &[u32] = if is_cuda_wb {
+                        // Direct slice read from cacheable WB pinned memory preserves L1/L2 locality.
+                        unsafe { std::slice::from_raw_parts(at(IDS) as *const u32, 3 * kt) }
+                    } else {
+                        // Bulk streaming reads, as in `routing`: plain loads of the Vulkan BAR mailbox are each an
+                        // uncached read (~130 us for one activation).
+                        route_words.resize((3 * kt).next_multiple_of(4), 0);
+                        unsafe { read_wc(at(IDS), &mut route_words) };
+                        &route_words
+                    };
+                    let gate_ref = if ced_unpinned_theta() > ced_theta() { m.w.layer(il, "ffn_gate_exps.weight").ok() } else { None };
+                    tail_select_into_2tier(v, kt, k, &mut keep_buf, |eid| {
+                        gate_ref.as_ref().is_some_and(|t| {
+                            let d = t.expert(eid, m.cfg.n_expert).data;
+                            crate::weights::is_ram_pinned(d.as_ptr() as usize, d.len())
+                        })
+                    });
                     if let Some(pre) = &pre {
-                        let missed: Vec<_> = (0..kt).filter(|&j| v[2 * kt + j] as i32 == -1 && keep[j]).map(|j| v[j] as usize).collect();
-                        // Gate and up first: they are read first.
-                        if !missed.is_empty() { pre.send(["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"].iter()
-                            .filter_map(|s| m.w.layer(il, s).ok())
-                            .flat_map(|t| missed.iter().map(move |&e| { let d = t.expert(e, m.cfg.n_expert).data; (d.as_ptr() as usize, d.len()) }).collect::<Vec<_>>())
-                            .collect()); }
+                        missed_buf.clear();
+                        missed_buf.extend((0..kt).filter(|&j| v[2 * kt + j] as i32 == -1 && keep_buf[j]).map(|j| v[j] as usize));
+                        curr_routed.clear();
+                        curr_routed.extend((0..kt).filter(|&j| keep_buf[j]).map(|j| v[j] as usize));
+                        curr_routed.sort_unstable();
+                        curr_routed.dedup();
+                        omtp.observe_and_predict(il, &curr_routed, &mut omtp_pred);
+                        let mut slices: Vec<(usize, usize)> = Vec::new();
+                        if !missed_buf.is_empty() {
+                            missed_buf.sort_unstable();
+                            missed_buf.dedup();
+                            for s in ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"] {
+                                if let Ok(t) = m.w.layer(il, s) {
+                                    for &e in &missed_buf {
+                                        let d = t.expert(e, m.cfg.n_expert).data;
+                                        slices.push((d.as_ptr() as usize, d.len()));
+                                    }
+                                }
+                            }
+                        }
+                        if !omtp_pred.is_empty() && il + 1 < m.cfg.n_layer {
+                            let next_il = il + 1;
+                            for s in ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"] {
+                                if let Ok(t) = m.w.layer(next_il, s) {
+                                    for &e in &omtp_pred {
+                                        let d = t.expert(e, m.cfg.n_expert).data;
+                                        slices.push((d.as_ptr() as usize, d.len()));
+                                    }
+                                }
+                            }
+                        }
+                        if !slices.is_empty() {
+                            pre.send(slices);
+                        }
                     }
                     let zero = |t: usize| unsafe { std::ptr::write_bytes(at(lay.y + t * n) as *mut f32, 0, n) };
                     if nt > 1 {
-                        // A verify batch: one pass over each missed expert's weights for all of its tokens.
-                        let (mut hs, mut sels, mut rows) = (Vec::new(), Vec::new(), Vec::new());
+                        let mut n_active = 0usize;
+                        rows_buf.clear();
                         for t in 0..nt {
-                            let (sel, any) = cpu_picks(v, kt, k, t, &keep);
-                            if sel.is_empty() { if any { zero(t) } continue; }
-                            let mut h = vec![0u32; n];
-                            unsafe { read_wc(at(lay.h + t * n), &mut h) };
-                            hs.push(h.into_iter().map(f32::from_bits).collect::<Vec<f32>>());
-                            sels.push(sel);
-                            rows.push(t);
+                            let any = cpu_picks_into(v, kt, k, t, &keep_buf, &mut sels_pool[n_active]);
+                            if sels_pool[n_active].is_empty() { if any { zero(t) } continue; }
+                            if is_cuda_wb {
+                                unsafe {
+                                    std::ptr::copy_nonoverlapping(at(lay.h + t * n) as *const f32, hs_pool[n_active].as_mut_ptr(), n);
+                                }
+                            } else {
+                                unsafe { read_wc(at(lay.h + t * n), &mut hidden_words) };
+                                for (h, &word) in hs_pool[n_active].iter_mut().zip(&hidden_words) {
+                                    *h = f32::from_bits(word);
+                                }
+                            }
+                            rows_buf.push(t);
+                            n_active += 1;
                         }
-                        if !hs.is_empty() {
-                            let ys = crate::cpu_moe::experts_multi(m, il, &hs, &sels);
-                            for (y, &t) in ys.iter().zip(&rows) {
+                        if n_active > 0 {
+                            let ys = crate::cpu_moe::experts_multi(m, il, &hs_pool[..n_active], &sels_pool[..n_active]);
+                            for (y, &t) in ys.iter().zip(&rows_buf) {
                                 unsafe { std::ptr::copy_nonoverlapping(y.as_ptr(), at(lay.y + t * n) as *mut f32, n) };
                             }
                         }
                     } else {
                         selected.clear();
-                        selected.extend((0..k).filter(|&j| v[2 * kt + j] as i32 == -1 && keep[j])
+                        selected.extend((0..k).filter(|&j| v[2 * kt + j] as i32 == -1 && keep_buf[j])
                             .map(|j| (v[j] as usize, f32::from_bits(v[kt + j]))));
                         if selected.is_empty() {
                             // Every CPU pick dropped: the combine still adds the result.
                             if (0..k).any(|j| v[2 * kt + j] as i32 == -1) { zero(0) }
                         } else {
-                            unsafe { read_wc(at(lay.h), &mut hidden_words) };
-                            for (h, &word) in hidden.iter_mut().zip(&hidden_words) { *h = f32::from_bits(word); }
+                            let h_slice: &[f32] = if is_cuda_wb {
+                                unsafe { std::slice::from_raw_parts(at(lay.h) as *const f32, n) }
+                            } else {
+                                unsafe { read_wc(at(lay.h), &mut hidden_words) };
+                                for (h, &word) in hidden.iter_mut().zip(&hidden_words) { *h = f32::from_bits(word); }
+                                &hidden
+                            };
                             let owned;
                             let y = if fused[il] {
-                                decode_scratch.run(m, il, &hidden, &selected)
+                                decode_scratch.run(m, il, h_slice, &selected)
                             } else {
-                                owned = crate::cpu_moe::experts(m, il, &hidden, &selected);
+                                owned = crate::cpu_moe::experts(m, il, h_slice, &selected);
                                 &owned
                             };
                             unsafe { std::ptr::copy_nonoverlapping(y.as_ptr(), at(lay.y) as *mut f32, n) };
                         }
                     }
-                    // SeqCst fences (mfence on x86) also order and flush write-combining stores (Vulkan maps the
-                    // mailbox through the BAR): y before DONE, and DONE out now.
                     if let Some(d) = delay { if (seq as usize * 31 + il) % 17 == 0 { std::thread::sleep(d) } }
-                    fence(Ordering::SeqCst);
-                    unsafe { at(DONE).write_volatile(seq) };
-                    fence(Ordering::SeqCst);
+                    if is_cuda_wb {
+                        // CUDA WB pinned memory: Release orders y writes before DONE; PCIe snoops CPU
+                        // caches on x86, so no post-DONE mfence is required.
+                        fence(Ordering::Release);
+                        unsafe { at(DONE).write_volatile(seq) };
+                    } else {
+                        // SeqCst fences (mfence on x86) also order and flush write-combining stores (Vulkan maps the
+                        // mailbox through the BAR): y before DONE, and DONE out now.
+                        fence(Ordering::SeqCst);
+                        unsafe { at(DONE).write_volatile(seq) };
+                        fence(Ordering::SeqCst);
+                    }
                     bn.fetch_add(t0.elapsed().as_nanos() as u64, Ordering::Relaxed);
 
                 }
             }
         }))?;
-        Ok(CpuWorker { _mem: mem, host, dev, layout, seq: 0, layers, tx: Some(tx), stop, busy_ns, thread: Some(thread) })
+        Ok(CpuWorker { _mem: mem, host, dev, layout, is_cuda_wb, seq: 0, layers, tx: Some(tx), stop, busy_ns, thread: Some(thread) })
     }
 
     /// Start a new token: returns the sequence number the GPU must publish with.
@@ -248,10 +583,15 @@ impl CpuWorker {
         let b = il * self.layout.stride;
         let rd = |o: usize| unsafe { (self.host as *const u32).add(b + o).read_volatile() };
         let k = self.layout.k * (rd(NTOK) as usize).clamp(1, TMAX);
-        // One bulk read: on Vulkan the mailbox is BAR memory, where each host read is a slow uncached access.
-        let mut v = vec![0u32; (3 * k).next_multiple_of(4)];
-        unsafe { read_wc((self.host as *const u32).add(b + IDS), &mut v) };
-        (0..k).map(|j| (v[j] as i32, f32::from_bits(v[k + j]), v[2 * k + j] as i32)).collect()
+        if self.is_cuda_wb {
+            let v = unsafe { std::slice::from_raw_parts((self.host as *const u32).add(b + IDS), 3 * k) };
+            (0..k).map(|j| (v[j] as i32, f32::from_bits(v[k + j]), v[2 * k + j] as i32)).collect()
+        } else {
+            // One bulk read: on Vulkan the mailbox is BAR memory, where each host read is a slow uncached access.
+            let mut v = vec![0u32; (3 * k).next_multiple_of(4)];
+            unsafe { read_wc((self.host as *const u32).add(b + IDS), &mut v) };
+            (0..k).map(|j| (v[j] as i32, f32::from_bits(v[k + j]), v[2 * k + j] as i32)).collect()
+        }
     }
 
     /// The first layer whose combine gave up waiting (verdict 2) in the last request: the layers before it ran.
@@ -279,19 +619,85 @@ impl CpuWorker {
 /// Wait for the GPU to raise `seq` in a layer's request word: returns the word then, or as soon as it or the skip
 /// word holds a newer seq (the GPU moved on without asking); None on `stop`. Spins for 2 ms, then naps 50 us a
 /// check, so a request the GPU never sends costs no core (#141).
-fn n_cores() -> usize { pin_cores(1).map_or(0, |_| (0..1024).take_while(|c| std::path::Path::new(&format!("/sys/devices/system/cpu/cpu{c}")).exists()).filter(|&c| first_sibling(c) == Some(c)).count()) }
+#[cfg(windows)]
+fn win_core_masks() -> Vec<usize> {
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct SysLogicalProcInfo {
+        processor_mask: usize,
+        relationship: u32,
+        _data: [u64; 2],
+    }
+    const RELATION_PROCESSOR_CORE: u32 = 0;
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetLogicalProcessorInformation(buf: *mut SysLogicalProcInfo, len: *mut u32) -> i32;
+        fn GetLastError() -> u32;
+    }
+    let mut bytes = 0u32;
+    let ok = unsafe { GetLogicalProcessorInformation(std::ptr::null_mut(), &mut bytes) };
+    if ok != 0 || unsafe { GetLastError() } != ERROR_INSUFFICIENT_BUFFER || bytes == 0 {
+        return Vec::new();
+    }
+    let count = (bytes as usize) / size_of::<SysLogicalProcInfo>();
+    let mut buf = vec![SysLogicalProcInfo::default(); count];
+    if unsafe { GetLogicalProcessorInformation(buf.as_mut_ptr(), &mut bytes) } == 0 {
+        return Vec::new();
+    }
+    let count = (bytes as usize) / size_of::<SysLogicalProcInfo>();
+    let mut masks: Vec<usize> = buf[..count]
+        .iter()
+        .filter(|e| e.relationship == RELATION_PROCESSOR_CORE && e.processor_mask != 0)
+        .map(|e| e.processor_mask)
+        .collect();
+    masks.sort_by_key(|m| m.trailing_zeros());
+    masks
+}
 
+fn n_cores() -> usize {
+    #[cfg(target_os = "linux")]
+    {
+        return pin_cores(1).map_or(0, |_| {
+            (0..1024)
+                .take_while(|c| std::path::Path::new(&format!("/sys/devices/system/cpu/cpu{c}")).exists())
+                .filter(|&c| first_sibling(c) == Some(c))
+                .count()
+        });
+    }
+    #[cfg(windows)]
+    {
+        return win_core_masks().len();
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    0
+}
+
+#[cfg(target_os = "linux")]
 fn first_sibling(cpu: usize) -> Option<usize> {
     std::fs::read_to_string(format!("/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list")).ok()?
         .trim().split([',', '-']).next()?.parse().ok()
 }
 
-/// One logical CPU on each physical core (the first of its SMT siblings) but the first core: `n` of them, from sysfs.
 fn pin_cores(n: usize) -> Option<Vec<usize>> {
-    if !cfg!(target_os = "linux") { return None; }
-    let cores: Vec<usize> = (0..1024).take_while(|c| std::path::Path::new(&format!("/sys/devices/system/cpu/cpu{c}")).exists())
-        .filter(|&c| first_sibling(c) == Some(c)).collect();
-    (cores.len() > n).then(|| cores[1..=n].to_vec())
+    #[cfg(target_os = "linux")]
+    {
+        let cores: Vec<usize> = (0..1024)
+            .take_while(|c| std::path::Path::new(&format!("/sys/devices/system/cpu/cpu{c}")).exists())
+            .filter(|&c| first_sibling(c) == Some(c))
+            .collect();
+        return (cores.len() > n).then(|| cores[1..=n].to_vec());
+    }
+    #[cfg(windows)]
+    {
+        let cores: Vec<usize> = win_core_masks().into_iter().map(|m| m.trailing_zeros() as usize).collect();
+        return (cores.len() > n).then(|| cores[1..=n].to_vec());
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        let _ = n;
+        None
+    }
 }
 
 fn set_affinity(cpus: &[usize]) {
@@ -302,27 +708,59 @@ fn set_affinity(cpus: &[usize]) {
         for &c in cpus { if c < 1024 { set[c / 64] |= 1 << (c % 64); } }
         sched_setaffinity(0, 128, set.as_ptr());
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    unsafe {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentThread() -> isize;
+            fn SetThreadAffinityMask(thread: isize, mask: usize) -> usize;
+        }
+        let mut mask: usize = 0;
+        for &c in cpus {
+            if c < usize::BITS as usize {
+                mask |= 1usize << c;
+            }
+        }
+        if mask != 0 {
+            SetThreadAffinityMask(GetCurrentThread(), mask);
+        }
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     let _ = cpus;
 }
 
 fn pin_to(cpu: usize) { set_affinity(&[cpu]); }
 
-/// The calling thread (it drives the GPU and spins in CUDA's waits) to the first physical core and its siblings.
 fn pin_host() {
-    let sib = std::fs::read_to_string("/sys/devices/system/cpu/cpu0/topology/thread_siblings_list").unwrap_or_default();
-    let cpus: Vec<usize> = sib.trim().split(',').filter_map(|x| x.split('-').next()?.parse().ok()).collect();
-    if !cpus.is_empty() { set_affinity(&cpus); }
+    #[cfg(target_os = "linux")]
+    {
+        let sib = std::fs::read_to_string("/sys/devices/system/cpu/cpu0/topology/thread_siblings_list").unwrap_or_default();
+        let cpus: Vec<usize> = sib.trim().split(',').filter_map(|x| x.split('-').next()?.parse().ok()).collect();
+        if !cpus.is_empty() { set_affinity(&cpus); }
+    }
+    #[cfg(windows)]
+    if let Some(&mask) = win_core_masks().first() {
+        let cpus: Vec<usize> = (0..usize::BITS as usize).filter(|&c| (mask & (1usize << c)) != 0).collect();
+        if !cpus.is_empty() { set_affinity(&cpus); }
+    }
 }
 
 fn wait_req(seq: u32, req: impl Fn() -> u32, skip: impl Fn() -> u32, stop: &AtomicBool) -> Option<u32> {
     let ahead = |v: u32| v != 0 && (v.wrapping_sub(seq) as i32) >= 0;
     let t0 = Instant::now();
+    let mut spins = 0u32;
+    let mut spinning = true;
     loop {
         let r = req();
         if r == seq || ahead(r) || ahead(skip()) { return Some(r); }
         if stop.load(Ordering::Relaxed) { return None; }
-        if t0.elapsed() < Duration::from_millis(2) { std::hint::spin_loop(); } else { std::thread::sleep(Duration::from_micros(50)); }
+        if spinning {
+            spins = spins.wrapping_add(1);
+            if (spins & 255) == 0 && t0.elapsed() >= Duration::from_millis(2) { spinning = false; }
+            else { std::hint::spin_loop(); }
+        } else {
+            std::thread::sleep(Duration::from_micros(50));
+        }
     }
 }
 
@@ -334,17 +772,25 @@ fn wait_req_hot(seq: u32, req: impl Fn() -> u32 + Sync, skip: impl Fn() -> u32 +
     let ahead = |v: u32| v != 0 && (v.wrapping_sub(seq) as i32) >= 0;
     let r = req();
     if r == seq || ahead(r) || ahead(skip()) || rayon::current_num_threads() < 2 { return wait_req(seq, req, skip, stop); }
-    let (done, out) = (AtomicBool::new(false), std::sync::Mutex::new(None));
+    let (done, out) = (AtomicBool::new(false), AtomicU64::new(u64::MAX));
     rayon::broadcast(|ctx| {
         if ctx.index() == 0 {
-            *out.lock().unwrap() = wait_req(seq, &req, &skip, stop);
+            if let Some(v) = wait_req(seq, &req, &skip, stop) { out.store(v as u64, Ordering::Relaxed); }
             done.store(true, Ordering::Release);
         } else {
             let t0 = Instant::now();
-            while !done.load(Ordering::Acquire) && t0.elapsed() < Duration::from_millis(2) { std::hint::spin_loop(); }
+            let mut spins = 0u32;
+            while !done.load(Ordering::Acquire) {
+                spins = spins.wrapping_add(1);
+                static SPIN_MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+                let ms = *SPIN_MS.get_or_init(|| std::env::var("STRATA_SPIN_MS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(4));
+                if (spins & 255) == 0 && t0.elapsed() >= Duration::from_millis(ms) { break; }
+                std::hint::spin_loop();
+            }
         }
     });
-    out.into_inner().unwrap()
+    let v = out.load(Ordering::Relaxed);
+    if v == u64::MAX { None } else { Some(v as u32) }
 }
 
 /// Copies `out.len()` (a multiple of 4) words from 16-byte aligned `p`. On write-combining memory (the Vulkan BAR

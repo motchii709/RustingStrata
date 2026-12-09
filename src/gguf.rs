@@ -202,6 +202,16 @@ impl Gguf {
     }
 
     fn open_one(path: &Path, file: usize, read: bool, moe: MoeOptions) -> anyhow::Result<Gguf> {
+        #[cfg(windows)]
+        let f = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(0x1000_0000) // FILE_FLAG_RANDOM_ACCESS
+                .open(path)
+                .with_context(|| format!("open {}", path.display()))?
+        };
+        #[cfg(not(windows))]
         let f = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
         let mmap = unsafe { Mmap::map(&f)? };
         // Expert rows are 2 MB apart in a file the page cache reads at random: huge pages save TLB misses.

@@ -568,6 +568,10 @@ pub struct GpuModel<'a> {
     /// Serve policy: a prefill may move only a few experts and leaves decode's routing counts as they were, so each
     /// turn starts with the last reply's hot set (`ExpertCache::settle`; `STRATA_RESET_COUNTS`; `serve` turns it on).
     pub keep_decode_set: bool,
+    /// Wave 1: locality bias alpha for decode-only MoE top-K selection (`STRATA_LOCALITY_BIAS`, default 0.0).
+    locality_bias: f32,
+    /// Guard to ensure locality bias is never applied during prefill paths (e.g., `step_embed`).
+    in_prefill: std::cell::Cell<bool>,
     pub hits: usize,
     pub misses: usize,
     /// Forwards this part ran (decode tokens): the base of the per-token stats `Runner::finish` prints.
@@ -851,7 +855,7 @@ impl<'a> GpuModel<'a> {
                             kp: lt(il, "indexer.k_proj.weight")?, qp: lt(il, "indexer.q_proj.weight")?,
                             kn: lt(il, "indexer.k_norm.weight")?, qn: lt(il, "indexer.q_norm.weight")?,
                             // Rows of 128 floats per position, as the KV rows (`kv_bufs`): ctx / 4 blocks of 512.
-                            pool: (0..ns).map(|_| gpu.zeros::<f32>(ctx * QSA_D / QSA_POOL)).collect::<anyhow::Result<_>>()?, ring: (4 * il * QSA_RING) as u64,
+                            pool: (0..ns).map(|_| if crate::host_attn::on_host(il) && std::env::var_os("STRATA_QSA_POOL_GPU").is_none() { kv_alloc(gpu.as_ref(), il, ctx * QSA_D / QSA_POOL * 4) } else { gpu.zeros::<f32>(ctx * QSA_D / QSA_POOL) }).collect::<anyhow::Result<_>>()?, ring: (4 * il * QSA_RING) as u64,
                         })
                     } else { None },
                 }
@@ -1212,7 +1216,7 @@ impl<'a> GpuModel<'a> {
             },
             _ => None,
         };
-        let (free1, _) = gpu.mem_info()?;
+        let (free1, total_vram) = gpu.mem_info()?;
         // Past the budget the driver spills buffers to system memory: RADV then runs a long prefill slowly enough to
         // hit amdgpu's job timeout and lose the device. A margin above 512 MB only leaves fewer expert slots.
         let floor = vram_margin.min(512 << 20);
@@ -1222,7 +1226,7 @@ impl<'a> GpuModel<'a> {
         let cache = if c.is_moe() {
             // STRATA_EXPERT_MB sets the expert slot budget explicitly (0: no slots, every expert on the CPU, which the
             // split test relies on); otherwise use free VRAM minus margin.
-            let budget = match std::env::var("STRATA_EXPERT_MB")
+            let mut budget = match std::env::var("STRATA_EXPERT_MB")
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
             {
@@ -1230,8 +1234,63 @@ impl<'a> GpuModel<'a> {
                     crate::say!("note: STRATA_EXPERT_MB={mb} override active (reported free device heap: {} MB)", free1 >> 20);
                     mb << 20
                 }
-                None => free1.saturating_sub(vram_margin),
+                None => {
+                    if let Ok(eb) = std::env::var("STRATA_EXPERT_BUDGET_MB") {
+                        if let Ok(mb) = eb.parse::<usize>() {
+                            crate::say!("STRATA_EXPERT_BUDGET_MB: forcing expert VRAM budget = {} MB (bypassing WDDM cuMemGetInfo under-report)", mb);
+                            mb << 20
+                        } else {
+                            let cap = std::env::var("STRATA_VRAM_CAP_MB").ok().and_then(|v| v.parse::<usize>().ok()).map(|mb| mb << 20);
+                            let eff = match cap { Some(c) => free1.min(c), None => free1 };
+                            eff.saturating_sub(vram_margin)
+                        }
+                    } else {
+                        let cap = std::env::var("STRATA_VRAM_CAP_MB")
+                            .ok()
+                            .and_then(|v| v.parse::<usize>().ok())
+                            .map(|mb| mb << 20);
+                        let eff = match cap { Some(c) => free1.min(c), None => free1 };
+                        eff.saturating_sub(vram_margin)
+                    }
+                },
             };
+            // Wave 1 + v10: WDDM safety VRAM cap (STRATA_VRAM_MIN_FREE_MB, default 250 MiB; 0 disables).
+            // On Windows, query DXGI IDXGIAdapter3::QueryVideoMemoryInfo for true OS-granted local VRAM budget
+            // so desktop DWM / browser usage fluctuations never silently trigger WDDM shared-DDR4 spill.
+            let min_free_mb: usize = std::env::var("STRATA_VRAM_MIN_FREE_MB")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(250);
+            if min_free_mb > 0 && total_vram > 0 {
+                let min_free_bytes = min_free_mb.saturating_mul(1 << 20);
+                let safe_cap = if let Some((dxgi_budget, dxgi_usage)) = query_dxgi_local_vram() {
+                    let headroom = (dxgi_budget as usize).saturating_sub(dxgi_usage as usize);
+                    crate::say!(
+                        "STRATA_DXGI_VRAM: budget={} MB, current_usage={} MB, headroom={} MB (min_free={} MB)",
+                        dxgi_budget >> 20,
+                        dxgi_usage >> 20,
+                        headroom >> 20,
+                        min_free_mb
+                    );
+                    headroom.saturating_sub(min_free_bytes)
+                } else {
+                    let used_model = free0.saturating_sub(free1);
+                    let wddm_reserve = total_vram.saturating_sub(free0).clamp(128 << 20, 256 << 20);
+                    total_vram
+                        .saturating_sub(used_model)
+                        .saturating_sub(wddm_reserve)
+                        .saturating_sub(min_free_bytes)
+                };
+                if budget > safe_cap {
+                    crate::say!(
+                        "STRATA_VRAM_MIN_FREE_MB: clamping expert budget {} MB -> {} MB (keeping >= {} MB free for WDDM safety)",
+                        budget >> 20,
+                        safe_cap >> 20,
+                        min_free_mb
+                    );
+                    budget = safe_cap;
+                }
+            }
             Some(ExpertCache::new(m, &*gpu, budget, range.start..range.end + (mtp && c.eagle3.is_none()) as usize)?)
         } else { None };
         let moe_layers: Vec<usize> = range.clone().filter(|&il| c.is_moe_layer(il)).collect();
@@ -1248,12 +1307,13 @@ impl<'a> GpuModel<'a> {
         let pids = if prefetch { Some(gpu.zeros::<i32>((c.n_layer + 1) * c.n_expert_used)?) } else { None };
         let mb = |b: usize| b as f64 / 1048576.0;
         crate::say!(
-            "plan: weights+state+scratch {:.0} MB (KV {:.0} MB for {kv0} tokens{}{}, prefill {:.0} MB), expert slots {:.0} MB, resident experts {}/{}",
+            "plan: weights+state+scratch {:.0} MB (KV {:.0} MB for {kv0} tokens{}{}, prefill {:.0} MB), expert slots {:.0} MB, resident experts {}/{}{}",
             mb(free0.saturating_sub(free1)), mb((gpu.kv_words(kv0 * kv) + gpu.kv_words_v(kv0 * kv)) * 2 * c.layers[range.clone()].iter().filter(|&&k| k == LayerKind::Attn).count()),
             if ns > 1 { format!(" in each of {ns} slots") } else { String::new() },
             if grow { format!(", growing to {ctx} on demand") } else { String::new() }, mb(pf.as_ref().map_or(0, |p| p.bytes())),
             mb(cache.as_ref().map_or(0, |x| x.slot_bytes_total())),
             cache.as_ref().map_or(0, |x| x.resident_count()), cache.as_ref().map_or(0, |x| x.total_experts()),
+            if free1 < (80 << 20) { format!(" [WARN: free VRAM {:.0} MB < 80 MB, potential WDDM shared-RAM spill]", mb(free1)) } else { String::new() },
         );
         // R3: expert bytes per token and the per-layer working set, against the 6 MB L2 of the V100, so the prefetch
         // decision has numbers in the log (the attained GB/s is printed after a bench run).
@@ -1268,9 +1328,57 @@ impl<'a> GpuModel<'a> {
         let adapt_every = std::env::var("STRATA_ADAPT_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
         let adapt_swaps = std::env::var("STRATA_ADAPT_SWAPS").ok().and_then(|v| v.parse().ok()).unwrap_or(64);
         let keep_decode_set = std::env::var_os("STRATA_RESET_COUNTS").is_some();
+        let locality_bias: f32 = std::env::var("STRATA_LOCALITY_BIAS")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|&v| v.is_finite() && v > 0.0)
+            .unwrap_or(0.0);
+        if c.is_moe() && range.start == 0 && locality_bias > 0.0 {
+            crate::say!(
+                "STRATA_LOCALITY_BIAS: enabled (alpha={:.3}, top2_protected=true, weight_unbiased=true, decode_only=true)",
+                locality_bias
+            );
+        }
         let _ = &mut ext_draft;
+        if let Some(mb) = std::env::var("STRATA_PIN_RAM_MB").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&v| v > 0) {
+            let budget = mb * 1024 * 1024;
+            if crate::weights::pin_ram_init(budget) {
+                let mut n_pinned_exps = 0usize;
+                if let Ok(te) = m.w.get("token_embd.weight") {
+                    crate::weights::pin_ram_range(te.data.as_ptr() as usize, te.data.len());
+                }
+                let mut n_prefetched_ranges = 0usize;
+                let mut prefetched_bytes = 0usize;
+                if let Some(ref c_ref) = cache {
+                    let (used, bud) = crate::weights::pin_ram_stats();
+                    let rem = bud.saturating_sub(used);
+                    if rem > 0 {
+                        let top = c_ref.global_top_cpu_experts(m, rem);
+                        // Coalesced sequential NVMe read-ahead into physical RAM first
+                        for chunk in top.chunks(256) {
+                            crate::weights::will_need_batch(chunk);
+                        }
+                        let mut lock_open = true;
+                        for (ptr, len) in top {
+                            if lock_open && crate::weights::pin_ram_range(ptr, len) {
+                                n_pinned_exps += 1;
+                            } else {
+                                lock_open = false;
+                                n_prefetched_ranges += 1;
+                                prefetched_bytes += len;
+                            }
+                        }
+                    }
+                }
+                let (used, bud) = crate::weights::pin_ram_stats();
+                eprintln!("STRATA_PIN_RAM_MB: locked {:.1} MB ({} slices) + prefetched {:.1} MB ({} slices) / {:.0} MB budget",
+                    used as f64 / 1048576.0, n_pinned_exps, prefetched_bytes as f64 / 1048576.0, n_prefetched_ranges, bud as f64 / 1048576.0);
+            } else {
+                eprintln!("STRATA_PIN_RAM_MB: VirtualLock working-set init failed (budget {} MB)", mb);
+            }
+        }
         crate::weights::trim_working_set();
-        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 32, pf, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, vram_margin,
+        Ok(GpuModel { m, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, saved, saved_pos: 0, saved_ids: vec![], sys: None, parked: vec![], owner: 0, saved_owner: 0, sys_owner: 0, cache_ram: 0, cache, adapt_every, adapt_swaps, keep_decode_set, locality_bias, in_prefill: std::cell::Cell::new(false), hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, resumed: Default::default(), lora_applied: Default::default(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short: 8, pf, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0, rows: vec![], row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage })
     }
 
@@ -1444,7 +1552,9 @@ impl<'a> GpuModel<'a> {
         self.gpu.put(&[self.pos as i32, seq as i32], &self.step_buf, 0)?;
         self.gpu.put(&pos.map(|p| [p, seq as i32]).concat(), &self.mrope_buf, 0)?;
         self.mrope = true;
+        self.in_prefill.set(true);
         let r = self.pass(1);
+        self.in_prefill.set(false);
         self.mrope = false;
         r?;
         let t = self.tail();
@@ -1607,7 +1717,7 @@ impl<'a> GpuModel<'a> {
         self.rows = rows.iter().zip(pos).map(|(r, &p)| (r.0, p)).collect();
         let mut key = 1 << 63 | nt as u64;
         for (r, &(sl, p)) in self.rows.iter().enumerate() { key |= (sl as u64) << (8 + 8 * r) | ((gq_min(p, 1) == 0) as u64) << (48 + r); }
-        if self.m.loras.is_empty() { self.gpu.graph(key, &mut || self.forward(nt, 0, None))?; } else { self.forward(nt, 0, None)?; }
+        if self.m.loras.is_empty() && self.locality_bias <= 0.0 { self.gpu.graph(key, &mut || self.forward(nt, 0, None))?; } else { self.forward(nt, 0, None)?; }
         if self.next.is_none() { return Ok(()); }
         self.gpu.sync()?;
         self.finish(nt, 0, None)?;
@@ -1625,6 +1735,15 @@ impl<'a> GpuModel<'a> {
     /// Layers per part: the split of the layers over the devices.
     pub fn part_layers(&self) -> Vec<usize> { self.parts().map(|p| p.layers.len()).collect() }
     pub fn parts(&self) -> impl Iterator<Item = &GpuModel<'a>> { std::iter::successors(Some(self), |p| p.next.as_deref()) }
+    pub fn maybe_save_profiles(&mut self, min_tokens: u64, min_interval: std::time::Duration) {
+        if let Some(c) = &mut self.cache {
+            let _ = c.ensure_profile_saved();
+            let _ = c.maybe_save_profile(min_tokens, min_interval);
+        }
+        if let Some(nx) = &mut self.next {
+            nx.maybe_save_profiles(min_tokens, min_interval);
+        }
+    }
 
     /// `POST /v1/vram`: resize each part's expert cache so that `reserve` bytes of its device stay free, counting
     /// every program's use (`None`: the `--vram-margin` the part loaded with), between one slot a pool and the size
@@ -2305,7 +2424,7 @@ impl<'a> GpuModel<'a> {
     /// Run the forward of `nt` tokens as a recorded graph (graph key `nt` and the attention regime), recorded on first use.
     fn run(&self, nt: usize) -> anyhow::Result<()> {
         let gq = gq_min(self.pos, nt);
-        if self.m.loras.is_empty() {
+        if self.m.loras.is_empty() && self.locality_bias <= 0.0 {
             // The RoPE path (fused, offset positions, M-RoPE) is part of the recorded ops.
             let rope = if self.mrope { 2 } else { (self.rope_offset != 0) as u64 };
             self.gpu.graph(self.graph_tag | nt as u64 | (gq as u32 as u64) << 8 | (self.cur as u64) << 40 | rope << 48, &mut || self.forward(nt, gq, None))
@@ -3852,6 +3971,9 @@ impl<'a> GpuModel<'a> {
                             Ok(())
                         })?;
                     }
+                    if self.locality_bias > 0.0 && nt == 1 && !self.in_prefill.get() && !cache.fully_resident() {
+                        self.apply_locality_bias(il, cache, c.n_expert, k)?;
+                    }
                     let route = || g.moe_route(p("rl"), c.n_expert, k, c.expert_weights_scale, lx.table_dev.addr(), ids, p("wts"), slots, p("wh"), p("h"), mb, ne, w.layout.h, step, nt, pid, c.router_sigmoid, hid, hmin);
                     // With a CPU part the route (which raises the worker's request) goes right after the router, so the
                     // shared expert's gate/up and the rotation run while the CPU computes its experts: Qwen3.8-Flash-Next
@@ -3913,6 +4035,70 @@ impl<'a> GpuModel<'a> {
             }
         }
         Ok(0)
+    }
+
+    /// Wave 1: decode-only locality-biased MoE routing (Selection / Weight separation).
+    /// Reads raw router logits `z[0..n_expert]` from `bufs["rl"]`, protects original Top-2 unconditionally,
+    /// scores remaining slots (3..=k) with `z[e] + alpha * sigma * is_gpu_resident(il, e)`, then writes back
+    /// unmodified `z[e]` for selected experts and `-f32::INFINITY` for unselected ones so `moe_route`
+    /// computes normalized weights strictly from the unbiased logits `z[e]`.
+    fn apply_locality_bias(&self, il: usize, cache: &ExpertCache, n_expert: usize, k: usize) -> anyhow::Result<()> {
+        let alpha = self.locality_bias;
+        if alpha <= 0.0 || n_expert <= k || k == 0 {
+            return Ok(());
+        }
+        let rl_buf = &self.bufs["rl"];
+        let z = self.gpu.get::<f32>(rl_buf, 0, n_expert)?;
+        let n_f = n_expert as f32;
+        let mean = z.iter().copied().sum::<f32>() / n_f;
+        let var = z.iter().map(|&v| { let d = v - mean; d * d }).sum::<f32>() / n_f;
+        let sigma = var.sqrt().max(1e-6_f32);
+        let bonus = alpha * sigma;
+
+        let mut selected = vec![false; n_expert];
+
+        // Unconditionally protect original Top-2 (tie-break by lower expert index, matching topk_warp).
+        let protect = k.min(2);
+        for _ in 0..protect {
+            let mut best_e = None;
+            let mut best_v = f32::NEG_INFINITY;
+            for (e, &val) in z.iter().enumerate() {
+                if !selected[e] && (best_e.is_none() || val > best_v) {
+                    best_v = val;
+                    best_e = Some(e);
+                }
+            }
+            if let Some(e) = best_e {
+                selected[e] = true;
+            }
+        }
+
+        // Select remaining (3..=k) slots using locality-biased score.
+        for _ in protect..k {
+            let mut best_e = None;
+            let mut best_s = f32::NEG_INFINITY;
+            for (e, &val) in z.iter().enumerate() {
+                if selected[e] { continue; }
+                let s = if cache.resident(il, e) { val + bonus } else { val };
+                if best_e.is_none() || s > best_s {
+                    best_s = s;
+                    best_e = Some(e);
+                }
+            }
+            if let Some(e) = best_e {
+                selected[e] = true;
+            }
+        }
+
+        // Selection / Weight separation: keep exact unbiased z[e] for selected Top-K, mask others to -INFINITY.
+        let mut masked = vec![f32::NEG_INFINITY; n_expert];
+        for (e, &sel) in selected.iter().enumerate() {
+            if sel {
+                masked[e] = z[e];
+            }
+        }
+        self.gpu.put(&masked, rl_buf, 0)?;
+        Ok(())
     }
 
     /// Whether this part's experts are all in VRAM and the backend takes `mb = 0`: no worker request, no mailbox
@@ -4076,6 +4262,7 @@ impl<'a> GpuModel<'a> {
             // No swap can be beneficial with no miss: `adapt` would only scan all 10240 entries (R2).
             if !fast && self.adapt_every > 0 && (count - nt) / self.adapt_every < count / self.adapt_every {
                 cache.adapt(self.m, &*self.gpu, self.adapt_swaps)?;
+                let _ = cache.maybe_save_profile(256, std::time::Duration::from_secs(60));
             }
         }
         Ok(())
@@ -4131,3 +4318,117 @@ mod tests {
 fn kv_alloc(gpu: &dyn Backend, il: usize, bytes: usize) -> anyhow::Result<Buf> {
     if crate::host_attn::on_host(il) { gpu.alloc_host(bytes) } else { gpu.alloc(bytes) }
 }
+
+/// Query Windows WDDM local VRAM budget & current process usage via DXGI (`IDXGIAdapter3::QueryVideoMemoryInfo`).
+/// Uses runtime `LoadLibraryA("dxgi.dll")` so no extra Cargo/linker dependencies are needed.
+#[cfg(windows)]
+fn query_dxgi_local_vram() -> Option<(u64, u64)> {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    struct Guid { data1: u32, data2: u16, data3: u16, data4: [u8; 8] }
+
+    #[repr(C)]
+    struct DxgiAdapterDesc1 {
+        description: [u16; 128],
+        vendor_id: u32,
+        device_id: u32,
+        sub_sys_id: u32,
+        revision: u32,
+        dedicated_video_memory: usize,
+        dedicated_system_memory: usize,
+        shared_system_memory: usize,
+        adapter_luid_low: u32,
+        adapter_luid_high: i32,
+        flags: u32,
+    }
+
+    #[repr(C)]
+    struct DxgiQueryVideoMemoryInfo {
+        budget: u64,
+        current_usage: u64,
+        available_for_reservation: u64,
+        current_reservation: u64,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn LoadLibraryA(lp_lib_file_name: *const u8) -> *mut c_void;
+        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *const c_void;
+    }
+
+    const IID_IDXGIFACTORY1: Guid = Guid {
+        data1: 0x770a_ae78, data2: 0xf26f, data3: 0x4dba,
+        data4: [0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87],
+    };
+    const IID_IDXGIADAPTER3: Guid = Guid {
+        data1: 0x6459_67a4, data2: 0x1392, data3: 0x4310,
+        data4: [0xa7, 0x98, 0x80, 0x53, 0xce, 0x3e, 0x93, 0xfd],
+    };
+
+    unsafe {
+        let hmod = LoadLibraryA(b"dxgi.dll\0".as_ptr());
+        if hmod.is_null() { return None; }
+        let sym = GetProcAddress(hmod, b"CreateDXGIFactory1\0".as_ptr());
+        if sym.is_null() { return None; }
+        let create_factory: unsafe extern "system" fn(*const Guid, *mut *mut c_void) -> i32 = std::mem::transmute(sym);
+        let mut factory: *mut c_void = std::ptr::null_mut();
+        if create_factory(&IID_IDXGIFACTORY1, &mut factory) < 0 || factory.is_null() {
+            return None;
+        }
+        let f_vtbl = *(factory as *const *const usize);
+        let enum_adapters1: unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32 =
+            std::mem::transmute(*f_vtbl.add(12));
+        let f_release: unsafe extern "system" fn(*mut c_void) -> u32 =
+            std::mem::transmute(*f_vtbl.add(2));
+
+        let mut best: Option<(u64, u64)> = None;
+        for idx in 0..8u32 {
+            let mut adapter: *mut c_void = std::ptr::null_mut();
+            if enum_adapters1(factory, idx, &mut adapter) < 0 || adapter.is_null() {
+                break;
+            }
+            let a_vtbl = *(adapter as *const *const usize);
+            let a_qi: unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32 =
+                std::mem::transmute(*a_vtbl.add(0));
+            let a_release: unsafe extern "system" fn(*mut c_void) -> u32 =
+                std::mem::transmute(*a_vtbl.add(2));
+            let get_desc1: unsafe extern "system" fn(*mut c_void, *mut DxgiAdapterDesc1) -> i32 =
+                std::mem::transmute(*a_vtbl.add(10));
+
+            let mut desc: DxgiAdapterDesc1 = std::mem::zeroed();
+            let desc_ok = get_desc1(adapter, &mut desc) >= 0;
+            let is_sw = desc_ok && (desc.flags & 2) != 0;
+            let is_nvidia = desc_ok && desc.vendor_id == 0x10DE;
+
+            if !is_sw {
+                let mut adapter3: *mut c_void = std::ptr::null_mut();
+                if a_qi(adapter, &IID_IDXGIADAPTER3, &mut adapter3) >= 0 && !adapter3.is_null() {
+                    let a3_vtbl = *(adapter3 as *const *const usize);
+                    let query_mem: unsafe extern "system" fn(*mut c_void, u32, u32, *mut DxgiQueryVideoMemoryInfo) -> i32 =
+                        std::mem::transmute(*a3_vtbl.add(14));
+                    let a3_release: unsafe extern "system" fn(*mut c_void) -> u32 =
+                        std::mem::transmute(*a3_vtbl.add(2));
+                    let mut info: DxgiQueryVideoMemoryInfo = std::mem::zeroed();
+                    if query_mem(adapter3, 0, 0, &mut info) >= 0 && info.budget > 0 {
+                        if is_nvidia {
+                            best = Some((info.budget, info.current_usage));
+                            a3_release(adapter3);
+                            a_release(adapter);
+                            break;
+                        } else if best.is_none() {
+                            best = Some((info.budget, info.current_usage));
+                        }
+                    }
+                    a3_release(adapter3);
+                }
+            }
+            a_release(adapter);
+        }
+        f_release(factory);
+        best
+    }
+}
+
+#[cfg(not(windows))]
+fn query_dxgi_local_vram() -> Option<(u64, u64)> { None }

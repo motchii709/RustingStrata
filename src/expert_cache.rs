@@ -10,6 +10,8 @@ use std::path::PathBuf;
 /// Share of each count kept per `adapt` (every 8 tokens by default): `counts` and `long`.
 const KEEP: f32 = 0.95;
 const LONG_KEEP: f32 = 0.999;
+const COLD_START_TOKENS: u64 = 256;
+const SWAP_HYSTERESIS: f32 = 1.15;
 
 pub const MATS: [&str; 3] = ["ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"];
 
@@ -71,8 +73,22 @@ pub struct ExpertCache {
     steady: f32,
     /// None under `STRATA_FIXED_EXPERTS`: placement ignores and keeps the saved profile and never adapts.
     profile: Option<PathBuf>,
+    /// First MoE layer index owned by this cache (used to count decoded tokens once per step in `record`).
+    first_moe: Option<usize>,
+    /// Active routed experts per token (`cfg.n_expert_used`), for converting `record` entries into token counts.
+    n_expert_used: usize,
     /// Whether `record` ran since the load: a fully resident run records nothing and must not rewrite the profile.
     recorded: bool,
+    /// Whether new routing counts have been recorded since the last profile save.
+    dirty: bool,
+    /// Decoded tokens recorded since the last profile save.
+    tokens_since_save: u64,
+    /// Total decoded tokens recorded since cache creation (for cold-start swap burst).
+    total_tokens: u64,
+    /// True when no saved routing profile existed at startup.
+    cold_start: bool,
+    /// Timestamp of the last profile save (or cache creation).
+    last_save: std::time::Instant,
     pub swaps: usize,
 }
 
@@ -130,6 +146,7 @@ impl ExpertCache {
         if let Some(p) = profile.as_ref().filter(|_| frac < 1.0) {
             crate::say!("expert profile: {}{}", p.display(), if counts.is_empty() { " (none yet: written when the run ends)" } else { "" });
         }
+        let cold_start = counts.is_empty();
         let mut long = counts;
         long.resize(n_layers * n, 0.0);
         // `counts` start from the profile at the size routing gives them in steady state (k experts per token, an
@@ -149,7 +166,14 @@ impl ExpertCache {
             });
         }
         let prompt = vec![0.0; counts.len()];
-        let mut cache = ExpertCache { pools, specs: pool_specs, full: (0, 0), layers: out, n_expert: n, counts, long, prompt, steady, profile, recorded: false, swaps: 0 };
+        let first_moe = out.iter().position(|l| l.is_some());
+        let mut cache = ExpertCache {
+            pools, specs: pool_specs, full: (0, 0), layers: out, n_expert: n,
+            first_moe, n_expert_used: c.n_expert_used,
+            counts, long, prompt, steady, profile,
+            recorded: false, dirty: false, tokens_since_save: 0, total_tokens: 0,
+            cold_start, last_save: std::time::Instant::now(), swaps: 0,
+        };
         cache.fill(m, gpu)?;
         cache.full = (cache.slot_bytes_total(), cache.slots());
         Ok(cache)
@@ -264,6 +288,12 @@ impl ExpertCache {
 
     pub fn record(&mut self, il: usize, ids: &[i32]) {
         self.recorded = true;
+        self.dirty = true;
+        if self.first_moe == Some(il) {
+            let toks = (ids.len() / self.n_expert_used.max(1)).max(1) as u64;
+            self.tokens_since_save = self.tokens_since_save.saturating_add(toks);
+            self.total_tokens = self.total_tokens.saturating_add(toks);
+        }
         for &e in ids {
             self.counts[il * self.n_expert + e as usize] += 1.0;
             self.long[il * self.n_expert + e as usize] += 1.0;
@@ -347,16 +377,66 @@ impl ExpertCache {
         rs
     }
 
+    /// Returns `(ptr, len)` mmap byte ranges of the top CPU-side (non-resident) experts across all layers,
+    /// ranked descending by `counts + 0.01 * long`, up to `budget_bytes`.
+    pub fn global_top_cpu_experts(&self, m: &crate::model::Model, budget_bytes: usize) -> Vec<(usize, usize)> {
+        let n = self.n_expert;
+        if budget_bytes == 0 || n == 0 {
+            return Vec::new();
+        }
+        let mut cands: Vec<(usize, usize, f32, usize)> = Vec::new();
+        for (il, layer) in self.layers.iter().enumerate() {
+            let Some(lx) = layer.as_ref() else { continue };
+            let exp_bytes: usize = lx.mats.iter().map(|mat| mat.bytes).sum();
+            if exp_bytes == 0 {
+                continue;
+            }
+            let base = il * n;
+            for e in 0..n {
+                if lx.table[e] < 0 {
+                    let score = self.counts[base + e] + 0.01 * self.long[base + e];
+                    cands.push((il, e, score, exp_bytes));
+                }
+            }
+        }
+        cands.sort_unstable_by(|a, b| b.2.total_cmp(&a.2).then_with(|| (a.0, a.1).cmp(&(b.0, b.1))));
+        let mut used = 0usize;
+        let mut rs = Vec::new();
+        for (il, e, _score, exp_bytes) in cands {
+            if used.saturating_add(exp_bytes) > budget_bytes {
+                break;
+            }
+            let lx = self.layers[il].as_ref().unwrap();
+            for (name, mat) in MATS.iter().zip(&lx.mats) {
+                if let Ok(w) = m.w.layer(il, name) {
+                    rs.push((w.data.as_ptr() as usize + e * mat.bytes, mat.bytes));
+                }
+            }
+            used += exp_bytes;
+        }
+        rs
+    }
+
     /// Decay counts, then per pool swap up to `max_swaps` cold residents for clearly hotter missed experts.
+    /// During cold start (no profile existed at startup and `total_tokens < 256`), allows a 2x swap burst.
     pub fn adapt(&mut self, m: &Model, gpu: &dyn Backend, max_swaps: usize) -> anyhow::Result<()> {
         if self.profile.is_none() { return Ok(()); }
         for c in &mut self.counts { *c *= KEEP; }
         for c in &mut self.long { *c *= LONG_KEEP; }
-        self.swap(m, gpu, max_swaps)
+        let sieve_on = std::env::var_os("STRATA_NO_SIEVE").is_none();
+        let cold_burst = self.cold_start && self.total_tokens < COLD_START_TOKENS;
+        // SIEVE-DomainShift: detect domain switch when resident routing mass drops < 12% of total
+        let tot_mass: f32 = self.counts.iter().sum();
+        let res_mass: f32 = self.pools.iter().flat_map(|p| p.owner.iter())
+            .map(|&(il, e)| self.counts[il * self.n_expert + e]).sum();
+        let domain_shift = sieve_on && tot_mass > 16.0 && (res_mass / tot_mass) < 0.12;
+        let effective_swaps = if cold_burst || domain_shift { max_swaps.saturating_mul(2) } else { max_swaps };
+        self.swap(m, gpu, effective_swaps)
     }
 
     fn swap(&mut self, m: &Model, gpu: &dyn Backend, max_swaps: usize) -> anyhow::Result<()> {
         let n = self.n_expert;
+        let cold_burst = self.cold_start && self.total_tokens < COLD_START_TOKENS;
         for p in 0..self.pools.len() {
             let mut hot: Vec<usize> = (0..self.counts.len())
                 .filter(|&i| self.layers[i / n].as_ref().is_some_and(|l| l.pool == p && l.table[i % n] < 0)).collect();
@@ -366,7 +446,18 @@ impl ExpertCache {
             smallest(&mut cold, max_swaps, |&a, &b| cnt(a, self).total_cmp(&cnt(b, self)));
             let mut touched = Vec::new();
             for (&h, &slot) in hot.iter().zip(&cold).take(max_swaps) {
-                if self.counts[h] < 1.5 * cnt(slot, self) + 2.0 { break; }
+                let cold_cnt = cnt(slot, self);
+                let sieve_shift = std::env::var_os("STRATA_NO_SIEVE").is_none() && {
+                    let tm: f32 = self.counts.iter().sum();
+                    let rm: f32 = self.pools[p].owner.iter().map(|&(il, e)| self.counts[il * n + e]).sum();
+                    tm > 16.0 && (rm / tm) < 0.12
+                };
+                let min_hot = if cold_burst || sieve_shift {
+                    cold_cnt * 1.15 + 0.5
+                } else {
+                    (1.5 * cold_cnt + 2.0).max(cold_cnt * SWAP_HYSTERESIS)
+                };
+                if self.counts[h] < min_hot { break; }
                 let (oil, oe) = self.pools[p].owner[slot];
                 self.layers[oil].as_mut().unwrap().table[oe] = -1;
                 self.pools[p].owner[slot] = (h / n, h % n);
@@ -386,14 +477,51 @@ impl ExpertCache {
         // A run that recorded nothing (a fully resident cache skips `record`) leaves the saved profile alone: writing
         // it back would at best repeat what was loaded and, on a first run without one, replace it with zeros (R2b).
         if !self.recorded { return Ok(()); }
-        std::fs::create_dir_all(profile.parent().unwrap())?;
+        if let Some(parent) = profile.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
         // Layers of other caches (a model split over devices) keep the counts their caches saved.
         let existing: Vec<f32> = std::fs::read(profile).unwrap_or_default().chunks_exact(4)
             .map(|x| f32::from_le_bytes(x.try_into().unwrap())).collect();
         let moe: Vec<bool> = self.layers.iter().map(|l| l.is_some()).collect();
         let all = profile_update(&existing, self.n_expert, &self.long, &moe);
-        std::fs::write(profile, all.iter().flat_map(|c| c.to_le_bytes()).collect::<Vec<u8>>())?;
+        let bytes: Vec<u8> = all.iter().flat_map(|c| c.to_le_bytes()).collect();
+        let mut tmp_os = profile.as_os_str().to_os_string();
+        tmp_os.push(format!(".tmp.{}", std::process::id()));
+        let tmp = PathBuf::from(tmp_os);
+        std::fs::write(&tmp, &bytes)?;
+        std::fs::rename(&tmp, profile)?;
         Ok(())
+    }
+
+    /// Persist the routing profile if dirty and both `min_tokens` and `min_interval` thresholds have been met.
+    pub fn maybe_save_profile(&mut self, min_tokens: u64, min_interval: std::time::Duration) -> anyhow::Result<bool> {
+        if self.profile.is_none() || !self.dirty || !self.recorded {
+            return Ok(false);
+        }
+        if self.tokens_since_save < min_tokens || self.last_save.elapsed() < min_interval {
+            return Ok(false);
+        }
+        self.save_profile()?;
+        self.dirty = false;
+        self.tokens_since_save = 0;
+        self.last_save = std::time::Instant::now();
+        Ok(true)
+    }
+
+    /// Persist the routing profile immediately if dirty and the profile file does not yet exist on disk.
+    pub fn ensure_profile_saved(&mut self) -> anyhow::Result<bool> {
+        let Some(profile) = &self.profile else { return Ok(false); };
+        if !self.dirty || !self.recorded || profile.exists() {
+            return Ok(false);
+        }
+        self.save_profile()?;
+        self.dirty = false;
+        self.tokens_since_save = 0;
+        self.last_save = std::time::Instant::now();
+        Ok(true)
     }
 }
 
@@ -438,14 +566,21 @@ mod tests {
     /// the fast path and `save_profile` read.
     fn fake(layers: usize, n: usize, resident: usize, profile: Option<PathBuf>) -> ExpertCache {
         let pool = Pool { buf: Buf::new(0, layers * n * 128, ()), slot_bytes: 128, owner: Vec::new() };
-        let ls = (0..layers).map(|_| Some(LayerExperts {
+        let ls: Vec<_> = (0..layers).map(|_| Some(LayerExperts {
             pool: 0,
             mats: [Mat { ty: GgmlType::F32, rows: 0, cols: 0, off: 0, bytes: 128 }; 3],
             table: vec![-1; n],
             table_dev: Buf::new(0, 4 * n, ()),
         })).collect();
-        let mut c = ExpertCache { pools: vec![pool], specs: vec![(128, layers * n)], full: (layers * n * 128, layers * n), layers: ls, n_expert: n, counts: vec![0.0; layers * n],
-            long: vec![0.0; layers * n], prompt: vec![0.0; layers * n], steady: 1.0, profile, recorded: false, swaps: 0 };
+        let first_moe = ls.iter().position(|l| l.is_some());
+        let cold_start = profile.as_ref().map_or(true, |p| !p.exists());
+        let mut c = ExpertCache {
+            pools: vec![pool], specs: vec![(128, layers * n)], full: (layers * n * 128, layers * n), layers: ls,
+            n_expert: n, first_moe, n_expert_used: 1,
+            counts: vec![0.0; layers * n], long: vec![0.0; layers * n], prompt: vec![0.0; layers * n],
+            steady: 1.0, profile, recorded: false, dirty: false, tokens_since_save: 0, total_tokens: 0,
+            cold_start, last_save: std::time::Instant::now(), swaps: 0,
+        };
         for il in 0..layers {
             for e in 0..resident {
                 c.pools[0].owner.push((il, e));

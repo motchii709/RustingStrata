@@ -271,7 +271,7 @@ pub(crate) fn tq_bits(m: u32) -> u32 { match m { 5 => 3, 6 => 2, _ => 4 } }
 
 /// u16 words a cache row of `n` values occupies in mode `m`.
 pub(crate) fn kv_mode_words(m: u32, n: usize) -> usize {
-    match m { 1 => n * 17 / 32, 2 | 4..=6 => n * 9 / 32, 3 => n * 3 / 16, _ => n }
+    match m { 1 => n * 17 / 32, 2 | 4..=5 => n * 9 / 32, 6 => n * 9 / 64, 3 => n * 3 / 16, _ => n }
 }
 
 /// `--kv q8`: KV cache rows in ggml q8_0 form (`kv_mode() == 1`).
@@ -699,6 +699,13 @@ impl Gpu {
         anyhow::ensure!(!((kv_k_mode > 0 || kv_v_mode > 0) && llama_numerics()), "--kv q8/q4 does not combine with --llama-numerics (its attention reads f16 KV)");
         if !unsafe { sys::is_culib_present() } {
             return Err(anyhow::anyhow!(if cfg!(windows) { "no NVIDIA driver (nvcuda.dll)" } else { "no NVIDIA driver (libcuda.so)" })).context("CUDA init");
+        }
+        if std::env::var_os("STRATA_CUDA_BLOCKING_SYNC").map(|v| v != "0").unwrap_or(true) {
+            unsafe {
+                let _ = cudarc::driver::sys::cuInit(0);
+                let _ = cudarc::driver::sys::cuDevicePrimaryCtxSetFlags_v2(device as i32, 0x04);
+            }
+            crate::say!("cuda device {device}: STRATA_CUDA_BLOCKING_SYNC enabled (CU_CTX_SCHED_BLOCKING_SYNC)");
         }
         let ctx = CudaContext::new(device).context("CUDA init")?;
         unsafe { ctx.disable_event_tracking() };
@@ -1492,8 +1499,13 @@ impl Backend for Gpu {
     fn alloc_host(&self, bytes: usize) -> anyhow::Result<Buf> {
         // Anonymous memory on 2 MB huge pages (the CPU attention walks it all each token: 4 KB pages cost ~30% in
         // TLB misses), then pinned and mapped into the device with cuMemHostRegister.
-        struct Reg(#[allow(dead_code)] memmap2::MmapMut, usize);
-        impl Drop for Reg { fn drop(&mut self) { unsafe { let _ = sys::cuMemHostUnregister(self.1 as *mut _); } } }
+        struct Reg(#[allow(dead_code)] memmap2::MmapMut, usize, u64);
+        impl Drop for Reg {
+            fn drop(&mut self) {
+                dev_host_remove(self.2);
+                unsafe { let _ = sys::cuMemHostUnregister(self.1 as *mut _); }
+            }
+        }
         const HP: usize = 2 << 20;
         let len = bytes.max(1).next_multiple_of(HP);
         let mut m = memmap2::MmapMut::map_anon(len + HP)?;
@@ -1506,11 +1518,14 @@ impl Backend for Gpu {
         let r = unsafe { sys::cuMemHostRegister_v2(h as *mut _, len, sys::CU_MEMHOSTREGISTER_DEVICEMAP | sys::CU_MEMHOSTREGISTER_PORTABLE) };
         anyhow::ensure!(r == sys::CUresult::CUDA_SUCCESS, "cuMemHostRegister: {r:?}");
         // From here a failure drops `reg`, which unregisters the range before the mapping goes.
-        let reg = Reg(m, h);
         let mut dev = 0;
         let r = unsafe { sys::cuMemHostGetDevicePointer_v2(&mut dev, h as *mut _, 0) };
-        anyhow::ensure!(r == sys::CUresult::CUDA_SUCCESS, "cuMemHostGetDevicePointer: {r:?}");
-        anyhow::ensure!(dev == h as u64, "mapped host memory has a device address other than its host one (no UVA)");
+        if r != sys::CUresult::CUDA_SUCCESS {
+            unsafe { let _ = sys::cuMemHostUnregister(h as *mut _); }
+            anyhow::bail!("cuMemHostGetDevicePointer: {r:?}");
+        }
+        dev_host_insert(dev, h);
+        let reg = Reg(m, h, dev);
         let b = Buf::new(dev, bytes, reg);
         // The staging of `attn_host`, made here at load time: allocating inside a graph capture breaks it.
         let mut st = HA_STAGE.lock().unwrap();
@@ -1532,13 +1547,15 @@ impl Backend for Gpu {
         let ctx = {
             let mut c = CTX.lock().unwrap();
             // Keyed by every field: a model loaded later can reuse a freed cache's addresses with other shapes.
-            let same = |a: &crate::host_attn::HostAttn| a.kc == kc as usize && a.vc == vc as usize && a.nt == nt && a.nh == nh
+            let hkc = dev_host_lookup(kc);
+            let hvc = dev_host_lookup(vc);
+            let same = |a: &crate::host_attn::HostAttn| a.kc == hkc && a.vc == hvc && a.nt == nt && a.nh == nh
                 && a.nkv == nkv && a.hd == hd && a.mode == self.kv_mode as u32 && a.scale.to_bits() == scale.to_bits();
             match c.iter().find(|e| same(unsafe { &*(e.3 as *const crate::host_attn::HostAttn) })) {
                 Some(e) => e.3,
                 None => {
                     let a = Box::leak(Box::new(crate::host_attn::HostAttn { q: bq as usize, step: bs as usize, part: bp as usize,
-                        kc: kc as usize, vc: vc as usize, nh, nkv, hd, nt, scale, mode: self.kv_mode as u32 })) as *mut _ as usize;
+                        kc: hkc, vc: hvc, nh, nkv, hd, nt, scale, mode: self.kv_mode as u32 })) as *mut _ as usize;
                     c.push((kc, vc, nt, a));
                     a
                 }
@@ -2158,7 +2175,16 @@ impl Backend for Gpu {
 
     fn moe_route(&self, p: u64, n: usize, k: usize, extra_scale: f32, table: u64, ids: u64, wts: u64, slots: u64, wh: u64, h: u64, mb: u64, nh: usize, h_off: usize, step: u64, t: usize, pid: u64, sigmoid: bool, hid: u64, hmin: i32) -> anyhow::Result<()> {
         anyhow::ensure!(n <= 512 && k <= 32, "moe_route: {n} experts, top {k}");
-        launch!(self, "moe_route", cfg((1, 1), 256, 0), p, n as i32, k as i32, extra_scale, table, ids, wts, slots, wh, h, mb, nh as i32, h_off as i32, step, t as i32, pid, sigmoid as i32, hid, hmin);
+        static ROUTE_CFG: std::sync::OnceLock<(f32, i32)> = std::sync::OnceLock::new();
+        let &(route_bias, protect_j) = ROUTE_CFG.get_or_init(|| {
+            let b: f32 = std::env::var("STRATA_ROUTE_BIAS").ok().and_then(|s| s.parse().ok()).unwrap_or(0.0);
+            let j: i32 = std::env::var("STRATA_ROUTE_PROTECT_J").ok().and_then(|s| s.parse().ok()).unwrap_or(2);
+            if b > 0.0 {
+                crate::say!("STRATA_ROUTE_BIAS: enabled (bias={:.4}, protect_j={}, selection/weight decoupled)", b, j);
+            }
+            (b, j)
+        });
+        launch!(self, "moe_route", cfg((1, 1), 256, 0), p, n as i32, k as i32, extra_scale, table, ids, wts, slots, wh, h, mb, nh as i32, h_off as i32, step, t as i32, pid, sigmoid as i32, hid, hmin, route_bias, protect_j);
         Ok(())
     }
 
@@ -2832,4 +2858,16 @@ impl Drop for Gpu {
             for (p, _) in pinned { unsafe { sys::cuMemHostUnregister(p as *mut _) }; }
         }
     }
+}
+
+static DEV_TO_HOST: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u64, usize>>> = std::sync::OnceLock::new();
+fn dev_host_insert(dev: u64, host: usize) {
+    DEV_TO_HOST.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+        .lock().unwrap().insert(dev, host);
+}
+fn dev_host_remove(dev: u64) {
+    if let Some(m) = DEV_TO_HOST.get() { m.lock().unwrap().remove(&dev); }
+}
+fn dev_host_lookup(dev: u64) -> usize {
+    DEV_TO_HOST.get().and_then(|m| m.lock().unwrap().get(&dev).copied()).unwrap_or(dev as usize)
 }

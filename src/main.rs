@@ -3653,6 +3653,17 @@ fn dry_breakers(tok: &Tokenizer, model: &str) -> std::sync::Arc<Vec<bool>> {
     b
 }
 
+static THINK_TEMP_ONCE: std::sync::OnceLock<Option<f32>> = std::sync::OnceLock::new();
+fn strata_think_temp() -> Option<f32> {
+    *THINK_TEMP_ONCE.get_or_init(|| {
+        let v = std::env::var("STRATA_THINK_TEMP").ok().and_then(|s| s.parse::<f32>().ok()).filter(|&t| t > 0.0);
+        if let Some(t) = v {
+            say!("STRATA_THINK_TEMP: enabled (think_temp={:.2}, restores request temp after </think>)", t);
+        }
+        v
+    })
+}
+
 /// Decoding of up to `n` tokens after `logits`; `emit` gets each new complete piece of text and returns true to stop.
 /// When `think_cap` is `Some((start_open, budget))` with `budget > 0`, forces `</think>\n\n` once `out.len() >= budget`
 /// while still inside a `<think>` block so the model proceeds directly to the answer.
@@ -3666,9 +3677,17 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
     let (mut out, mut start, mut row, mut ahead, mut stopped) = (Vec::new(), 0, 0, None, false);
     let (mut in_think, budget) = think_cap.unwrap_or((false, 0));
     let (mut saw_close, mut tail) = (false, String::new());
+    let base_temp = smp.temp;
+    let think_temp = strata_think_temp();
+    let track_think = budget > 0 || (think_temp.is_some() && base_temp > 0.0);
     // With a logit_bias or grammar every token is picked from the logits here: no speculation, no argmax on the GPU.
     let free = smp.limit.is_none();
     'outer: while out.len() < n {
+        if let Some(tt) = think_temp {
+            if base_temp > 0.0 {
+                smp.temp = if in_think && !saw_close { tt } else { base_temp };
+            }
+        }
         let next = match ahead.take() { Some(t) => t, None => smp.pick(&logits)? as u32 };
         if eos.contains(&next) { stopped = true; break; }
         let mut feed = false;
@@ -3706,7 +3725,7 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
             term::decoded(1);
             let s = tok.decode(&out[start..])?;
             if !s.ends_with('\u{fffd}') {
-                if budget > 0 && !saw_close {
+                if track_think && !saw_close {
                     tail.push_str(&s);
                     while tail.len() > 64 {
                         let c = tail.char_indices().nth(1).map_or(tail.len(), |(i, _)| i);
@@ -3745,6 +3764,7 @@ fn decode(r: &mut Runner, tok: &Tokenizer, mtp: bool, smp: &mut Sampler, mut log
             saw_close = true;
         }
     }
+    smp.temp = base_temp;
     if let Runner::Gpu(g) = r && let Some(ng) = g.ngram.as_mut() {
         let _ = ng.save_dynamic();
     }
@@ -4946,6 +4966,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             if !matches!(r, Runner::Slot(_)) { start(&mut busy); }
             // Whether the prompt reached the model: a client that left while it waited in the queue is not logged.
             let mut prefilled = false;
+            let mut cpu0 = 0.0f64;
             let res = (|| -> anyhow::Result<(Vec<u32>, bool)> {
                 let logits;
                 if serve::gone(&w) { anyhow::bail!("client closed the connection"); }
@@ -4970,6 +4991,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 if let Runner::Slot(c) = &*r && let Some(t) = c.started { t0 = t; start(&mut busy); }
                 prefilled = true;
                 t1 = Instant::now();
+                cpu0 = r.cpu_secs();
                 if serve::gone(&w) { anyhow::bail!("client closed the connection"); }
                 if req.stream {
                     if anth {
@@ -5013,6 +5035,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 if busy { st.busy -= 1; }
                 gpu_stats(r, &mut st);
             }
+            if let Runner::Gpu(g) = r { g.maybe_save_profiles(32, std::time::Duration::from_secs(15)); }
             let experts = match (h0, hits(r)) {
                 (Some((h0, m0)), Some((h1, m1))) if h1 + m1 > h0 + m0 => format!(", expert hit rate {:.1}%", 100.0 * (h1 - h0) as f64 / (h1 + m1 - h0 - m0) as f64),
                 _ => String::new(),
@@ -5023,8 +5046,16 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             };
             let decoded = t1.elapsed();
             let ms = |d: Duration| d.as_secs_f64() * 1e3;
+            let decode_ms_val = ms(decoded);
+            let cpu_ms = if prefilled { (r.cpu_secs() - cpu0).max(0.0) * 1e3 } else { 0.0 };
+            let gpu_ms = (decode_ms_val - cpu_ms).max(0.0);
+            let experts = if cpu_ms > 0.0 {
+                format!("{experts}, cpu {cpu_ms:.0}ms, gpu+sync {gpu_ms:.0}ms")
+            } else {
+                experts
+            };
             let mut last = serve::Last { at: created, model: name.into(), system_tokens: n_system, cached_tokens: cached,
-                prompt_tokens: ids.len(), completion_tokens: k, prefill_ms: ms(t1 - t0), decode_ms: ms(decoded), finish: String::new() };
+                prompt_tokens: ids.len(), completion_tokens: k, prefill_ms: ms(t1 - t0), decode_ms: decode_ms_val, finish: String::new() };
             // The next request starts from the saved history state or from scratch. A stream that already started is just cut off.
             let (out, stop) = match res {
                 Ok(x) => x,

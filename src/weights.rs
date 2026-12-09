@@ -340,18 +340,70 @@ impl<'a> Weights<'a> {
                 todo.push((lora, name, entry));
             }
         }
-        // Each target becomes an F32 copy: a dense model with every projection targeted needs 4 bytes a weight
-        // (about 100 GB for 27B), which swapped for minutes with no message (issue #142). Refuse that up front.
         let mut names: Vec<&String> = todo.iter().map(|t| t.1).collect();
         names.sort();
         names.dedup();
-        let need: u64 = names.iter().map(|n| self.get(n).map_or(0, |t| (t.rows * t.cols * 4) as u64)).sum();
-        if let Some(avail) = crate::memory::available_ram() {
-            anyhow::ensure!(need < avail, "lora: the adapter targets {} tensors, which take {} MB of host RAM as F32 once \
-                applied, and only {} MB is available; use an adapter with fewer targets (for example only attn_output and ffn_down)",
-                names.len(), need >> 20, avail >> 20);
+        if names.is_empty() {
+            return Ok(());
         }
-        if !names.is_empty() { crate::say!("lora: applying to {} tensors ({} MB as F32)", names.len(), need >> 20); }
+
+        let quant_mode = lora_quant_mode();
+        let cache_enabled = std::env::var("STRATA_LORA_CACHE").as_deref() != Ok("0");
+        let t0 = std::time::Instant::now();
+
+        let base_meta: Vec<(String, usize, usize, GgmlType)> = names
+            .iter()
+            .filter_map(|n| self.get(n).ok().map(|t| ((*n).clone(), t.rows, t.cols, t.ty)))
+            .collect();
+        let need_f32: u64 = base_meta.iter().map(|(_, r, c, _)| (*r as u64) * (*c as u64) * 4).sum();
+        let q8_ref_bytes: u64 = base_meta
+            .iter()
+            .map(|(_, r, c, _)| {
+                if c % 32 == 0 {
+                    (*r as u64) * ((*c as u64) / 32) * 34
+                } else {
+                    (*r as u64) * (*c as u64) * 4
+                }
+            })
+            .sum();
+
+        let cache_info = if cache_enabled {
+            Some(compute_lora_cache_info(self.g, loras, &base_meta, &quant_mode))
+        } else {
+            None
+        };
+
+        // Try loading pre-merged, pre-quantized tensors from disk cache (.rsml.bin).
+        if let Some((ref cache_path, cache_key)) = cache_info {
+            if let Some(loaded) = try_load_lora_cache(cache_path, cache_key, &base_meta) {
+                for (name, ty, rows, cols, bytes) in loaded {
+                    self.built.remove(&name);
+                    self.baked.remove(&name);
+                    let data: &'a [u8] = unsafe { std::slice::from_raw_parts(bytes.as_ptr(), bytes.len()) };
+                    let t = Tensor { ty, cols, rows, data, scale: 1.0 };
+                    self.baked.insert(name.clone(), bytes);
+                    self.built.insert(name.clone(), t);
+                    self.lora_baked.insert(name);
+                }
+                let (summary, total_bytes) = summarize_baked_tensors(&names, &self.built);
+                let total_mb = total_bytes as f64 / (1024.0 * 1024.0);
+                let saved_f32_mb = need_f32.saturating_sub(total_bytes) as f64 / (1024.0 * 1024.0);
+                let saved_q8_mb = (q8_ref_bytes as f64 - total_bytes as f64) / (1024.0 * 1024.0);
+                crate::say!(
+                    "lora: loaded cached merged tensors ({} tensors: {}, {:.1} MB in {:.2} s; saved {:.1} MB vs F32, {:+.1} MB vs Q8_0) [{}]",
+                    names.len(), summary, total_mb, t0.elapsed().as_secs_f64(), saved_f32_mb, saved_q8_mb, cache_path.display()
+                );
+                return Ok(());
+            }
+        }
+
+        // Each target temporarily expands to F32 during merge: guard against host RAM exhaustion (issue #142).
+        if let Some(avail) = crate::memory::available_ram() {
+            anyhow::ensure!(need_f32 < avail, "lora: the adapter targets {} tensors, which take {} MB of host RAM as F32 once \
+                applied, and only {} MB is available; use an adapter with fewer targets (for example only attn_output and ffn_down)",
+                names.len(), need_f32 >> 20, avail >> 20);
+        }
+
         for (lora, name, entry) in todo {
             let base = self.get(name)?;
             let mut w = base.to_f32();
@@ -367,13 +419,38 @@ impl<'a> Weights<'a> {
             });
             self.built.remove(name);
             self.baked.remove(name);
-            let bytes: Box<[u8]> = w.iter().flat_map(|f| f.to_le_bytes()).collect();
-            // `bytes` lives in `self.baked` until `clear_baked`, which removes the tensor below first.
+            let target_ty = select_lora_quant_type(name, base.cols, &quant_mode);
+            let bytes: Box<[u8]> = match target_ty {
+                GgmlType::F32 => w.iter().flat_map(|f| f.to_le_bytes()).collect(),
+                GgmlType::Q5K => quantize_q5_k(&w),
+                GgmlType::Q6K => quantize_q6_k(&w),
+                _ => quantize_q8_0(&w),
+            };
             let data: &'a [u8] = unsafe { std::slice::from_raw_parts(bytes.as_ptr(), bytes.len()) };
-            let t = Tensor { ty: crate::quant::GgmlType::F32, cols: base.cols, rows: base.rows, data, scale: 1.0 };
+            let t = Tensor { ty: target_ty, cols: base.cols, rows: base.rows, data, scale: 1.0 };
             self.baked.insert(name.clone(), bytes);
             self.built.insert(name.clone(), t);
             self.lora_baked.insert(name.clone());
+        }
+
+        let (summary, total_bytes) = summarize_baked_tensors(&names, &self.built);
+        let total_mb = total_bytes as f64 / (1024.0 * 1024.0);
+        let saved_f32_mb = need_f32.saturating_sub(total_bytes) as f64 / (1024.0 * 1024.0);
+        let saved_q8_mb = (q8_ref_bytes as f64 - total_bytes as f64) / (1024.0 * 1024.0);
+        crate::say!(
+            "lora: applied to {} tensors [mode={}] ({}) - {:.1} MB (saved {:.1} MB vs F32, {:+.1} MB vs Q8_0) in {:.2} s",
+            names.len(), quant_mode, summary, total_mb, saved_f32_mb, saved_q8_mb, t0.elapsed().as_secs_f64()
+        );
+
+        if let Some((ref cache_path, cache_key)) = cache_info {
+            let ts = std::time::Instant::now();
+            match save_lora_cache(cache_path, cache_key, &names, &self.built) {
+                Ok(()) => crate::say!(
+                    "lora: saved merged tensor cache ({:.1} MB in {:.2} s) -> {}",
+                    total_mb, ts.elapsed().as_secs_f64(), cache_path.display()
+                ),
+                Err(e) => crate::say!("lora: warning: failed to save cache {}: {e}", cache_path.display()),
+            }
         }
         Ok(())
     }
@@ -406,6 +483,9 @@ fn madvise(_: usize, _: usize, _: i32) {}
 pub fn trim_working_set() {
     #[cfg(windows)]
     {
+        if std::env::var("STRATA_NO_TRIM_WS").ok().as_deref() == Some("1") {
+            return;
+        }
         unsafe extern "system" {
             fn GetCurrentProcess() -> isize;
             fn SetProcessWorkingSetSize(p: isize, min: usize, max: usize) -> i32;
@@ -414,15 +494,258 @@ pub fn trim_working_set() {
     }
 }
 
-/// Starts reading mapped bytes p..p + n into the page cache without waiting (MADV_WILLNEED).
+#[cfg(windows)]
+#[derive(Copy, Clone)]
+#[repr(C)]
+struct Win32MemoryRangeEntry {
+    virtual_address: *mut std::ffi::c_void,
+    number_of_bytes: usize,
+}
+
+#[cfg(windows)]
+unsafe extern "system" {
+    fn GetCurrentProcess() -> isize;
+    fn PrefetchVirtualMemory(
+        h_process: isize,
+        number_of_entries: usize,
+        virtual_addresses: *const Win32MemoryRangeEntry,
+        flags: u32,
+    ) -> i32;
+}
+
+/// Starts reading mapped bytes p..p + n into the page cache without waiting (MADV_WILLNEED / PrefetchVirtualMemory).
 pub fn will_need(p: usize, n: usize) {
-    // One call reads at most one readahead window and silently skips the rest of its range (16 MB steps on a 4 MB
-    // window read 25% of a file). The window is read_ahead_kb, 128 KB unless the system or the file system raised it.
-    let (mut a, end) = (p & !4095, p + n);
-    while a < end {
-        let l = (end - a).min(128 << 10);
-        madvise(a, l, 3);
-        a += l;
+    if n == 0 { return; }
+    #[cfg(windows)]
+    {
+        let a = p & !4095;
+        let len = (p + n) - a;
+        let entry = Win32MemoryRangeEntry {
+            virtual_address: a as *mut std::ffi::c_void,
+            number_of_bytes: len,
+        };
+        unsafe { PrefetchVirtualMemory(GetCurrentProcess(), 1, &entry, 0) };
+    }
+    #[cfg(not(windows))]
+    {
+        // One call reads at most one readahead window and silently skips the rest of its range (16 MB steps on a 4 MB
+        // window read 25% of a file). The window is read_ahead_kb, 128 KB unless the system or the file system raised it.
+        let (mut a, end) = (p & !4095, p + n);
+        while a < end {
+            let l = (end - a).min(128 << 10);
+            madvise(a, l, 3);
+            a += l;
+        }
+    }
+}
+
+/// Batched prefetch for multiple mapped ranges in a single OS call on Windows.
+/// Coalesced page-cache prefetch: page-aligns, sorts, merges ranges within 64 KiB,
+/// and skips ranges already pinned in RAM via `PinManager`.
+pub fn will_need_batch(ranges: &[(usize, usize)]) {
+    if ranges.is_empty() { return; }
+    let mut aligned: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for &(p, n) in ranges {
+        if n == 0 { continue; }
+        let a = p & !4095;
+        let e = (p + n + 4095) & !4095;
+        if e > a && !is_ram_pinned(a, e - a) {
+            aligned.push((a, e));
+        }
+    }
+    if aligned.is_empty() { return; }
+    aligned.sort_unstable_by_key(|r| r.0);
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(aligned.len());
+    const GAP: usize = 65536;
+    for (a, e) in aligned {
+        if let Some(last) = merged.last_mut() {
+            if a <= last.1.saturating_add(GAP) {
+                if e > last.1 { last.1 = e; }
+                continue;
+            }
+        }
+        merged.push((a, e));
+    }
+    #[cfg(windows)]
+    {
+        let proc = unsafe { GetCurrentProcess() };
+        let mut entries = [Win32MemoryRangeEntry {
+            virtual_address: std::ptr::null_mut(),
+            number_of_bytes: 0,
+        }; 64];
+        for chunk in merged.chunks(64) {
+            for (k, &(a, e)) in chunk.iter().enumerate() {
+                entries[k] = Win32MemoryRangeEntry {
+                    virtual_address: a as *mut std::ffi::c_void,
+                    number_of_bytes: e - a,
+                };
+            }
+            unsafe { PrefetchVirtualMemory(proc, chunk.len(), entries.as_ptr(), 0) };
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        for (a, e) in merged { will_need(a, e - a); }
+    }
+}
+
+#[cfg(windows)]
+unsafe extern "system" {
+    fn SetProcessWorkingSetSizeEx(p: isize, min: usize, max: usize, flags: u32) -> i32;
+    fn VirtualLock(addr: *const std::ffi::c_void, size: usize) -> i32;
+    fn VirtualUnlock(addr: *const std::ffi::c_void, size: usize) -> i32;
+    fn GetCurrentThread() -> isize;
+    fn SetThreadInformation(h_thread: isize, info_class: u32, info: *const std::ffi::c_void, info_size: u32) -> i32;
+}
+
+struct PinManager {
+    budget: usize,
+    used: usize,
+    ranges: Vec<(usize, usize)>,
+}
+
+impl PinManager {
+    fn contains(&self, a: usize, e: usize) -> bool {
+        if self.ranges.is_empty() { return false; }
+        let idx = self.ranges.partition_point(|r| r.0 <= a);
+        idx > 0 && self.ranges[idx - 1].1 >= e
+    }
+    fn insert(&mut self, a: usize, e: usize) {
+        self.ranges.push((a, e));
+        self.ranges.sort_unstable_by_key(|r| r.0);
+        let mut out: Vec<(usize, usize)> = Vec::with_capacity(self.ranges.len());
+        for (s, en) in self.ranges.drain(..) {
+            if let Some(last) = out.last_mut() {
+                if s <= last.1 {
+                    if en > last.1 { last.1 = en; }
+                    continue;
+                }
+            }
+            out.push((s, en));
+        }
+        self.ranges = out;
+    }
+}
+
+static PIN_MGR: std::sync::OnceLock<std::sync::Mutex<PinManager>> = std::sync::OnceLock::new();
+
+fn pin_mgr() -> &'static std::sync::Mutex<PinManager> {
+    PIN_MGR.get_or_init(|| std::sync::Mutex::new(PinManager { budget: 0, used: 0, ranges: Vec::new() }))
+}
+
+/// Initializes RAM pinning budget and raises Windows process working-set quota.
+pub fn pin_ram_init(budget_bytes: usize) -> bool {
+    if budget_bytes == 0 { return false; }
+    let mut mgr = pin_mgr().lock().unwrap();
+    mgr.budget = budget_bytes;
+    #[cfg(windows)]
+    {
+        const QUOTA_LIMITS_HARDWS_MIN_ENABLE: u32 = 0x0000_0001;
+        let min_ws = budget_bytes.saturating_add(512 * 1024 * 1024);
+        let max_ws = min_ws.saturating_add(2 * 1024 * 1024 * 1024);
+        let ok = unsafe {
+            SetProcessWorkingSetSizeEx(GetCurrentProcess(), min_ws, max_ws, QUOTA_LIMITS_HARDWS_MIN_ENABLE)
+        };
+        if ok != 0 { return true; }
+        let ok2 = unsafe { SetProcessWorkingSetSizeEx(GetCurrentProcess(), min_ws, max_ws, 0) };
+        ok2 != 0
+    }
+    #[cfg(not(windows))]
+    { true }
+}
+
+/// Pins mapped bytes `ptr..ptr+len` in physical RAM within the initialized budget.
+pub fn pin_ram_range(ptr: usize, len: usize) -> bool {
+    if len == 0 { return false; }
+    let a = ptr & !4095;
+    let e = (ptr + len + 4095) & !4095;
+    let bytes = e - a;
+    let mut mgr = pin_mgr().lock().unwrap();
+    if mgr.budget == 0 || mgr.used.saturating_add(bytes) > mgr.budget {
+        return false;
+    }
+    if mgr.contains(a, e) { return true; }
+    #[cfg(windows)]
+    {
+        let ok = unsafe { VirtualLock(a as *const std::ffi::c_void, bytes) };
+        if ok == 0 { return false; }
+    }
+    mgr.used += bytes;
+    mgr.insert(a, e);
+    true
+}
+
+/// Unpins previously locked range.
+pub fn unpin_ram_range(ptr: usize, len: usize) {
+    if len == 0 { return; }
+    let a = ptr & !4095;
+    let e = (ptr + len + 4095) & !4095;
+    let bytes = e - a;
+    #[cfg(windows)]
+    unsafe { VirtualUnlock(a as *const std::ffi::c_void, bytes); }
+    let mut mgr = pin_mgr().lock().unwrap();
+    mgr.used = mgr.used.saturating_sub(bytes);
+    mgr.ranges.retain(|&(s, en)| !(s >= a && en <= e));
+}
+
+/// Fast lock-free-friendly check whether `[ptr, ptr+len)` is already pinned in RAM.
+pub fn is_ram_pinned(ptr: usize, len: usize) -> bool {
+    let Some(m) = PIN_MGR.get() else { return false; };
+    let Ok(mgr) = m.try_lock() else { return false; };
+    if mgr.ranges.is_empty() { return false; }
+    let a = ptr & !4095;
+    let e = (ptr + len + 4095) & !4095;
+    mgr.contains(a, e)
+}
+
+/// Returns `(pinned_bytes, budget_bytes)`.
+pub fn pin_ram_stats() -> (usize, usize) {
+    let mgr = pin_mgr().lock().unwrap();
+    (mgr.used, mgr.budget)
+}
+
+/// RAII guard lowering current thread memory priority to VERY_LOW (1) on Windows so cold
+/// file-mapped reads land in Standby Priority 1 instead of evicting Priority 5 warm experts.
+pub struct LowMemPriorityGuard {
+    active: bool,
+}
+
+impl LowMemPriorityGuard {
+    pub fn enter() -> Self {
+        #[cfg(windows)]
+        {
+            let prio: u32 = 1;
+            let ok = unsafe {
+                SetThreadInformation(
+                    GetCurrentThread(),
+                    0,
+                    &prio as *const u32 as *const std::ffi::c_void,
+                    std::mem::size_of::<u32>() as u32,
+                )
+            };
+            Self { active: ok != 0 }
+        }
+        #[cfg(not(windows))]
+        { Self { active: false } }
+    }
+}
+
+impl Drop for LowMemPriorityGuard {
+    fn drop(&mut self) {
+        if self.active {
+            #[cfg(windows)]
+            {
+                let prio: u32 = 5;
+                unsafe {
+                    SetThreadInformation(
+                        GetCurrentThread(),
+                        0,
+                        &prio as *const u32 as *const std::ffi::c_void,
+                        std::mem::size_of::<u32>() as u32,
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -683,7 +1006,13 @@ pub struct Prefetch { tx: Option<std::sync::mpsc::Sender<Vec<(usize, usize)>>>, 
 impl Prefetch {
     pub fn start() -> Prefetch {
         let (tx, rx) = std::sync::mpsc::channel::<Vec<(usize, usize)>>();
-        let th = std::thread::spawn(move || for rs in rx { for (p, n) in rs { will_need(p, n); } });
+        let th = std::thread::spawn(move || {
+            while let Ok(mut rs) = rx.recv() {
+                // Latest-wins drain: skip stale layers if compute moved ahead.
+                while let Ok(newer) = rx.try_recv() { rs = newer; }
+                will_need_batch(&rs);
+            }
+        });
         Prefetch { tx: Some(tx), th: Some(th) }
     }
     /// (address, bytes) ranges of mapped weights.
@@ -721,4 +1050,570 @@ fn nocow_file_counts_as_uncompressed() {
     std::fs::remove_dir_all(&d).ok();
     assert!(!plain);
     if set { assert!(after) }
+}
+
+// --- Wave 1: Mixed quantization (Q5_K / Q6_K / Q8_0) & disk cache (.rsml.bin) for LoRA-baked tensors ---
+
+const RSML_MAGIC: &[u8; 8] = b"RSMLBIN1";
+const RSML_END: &[u8; 8] = b"RSMLEND1";
+
+fn lora_quant_mode() -> String {
+    if std::env::var("STRATA_LORA_F32").as_deref() == Ok("1") {
+        return "f32".to_string();
+    }
+    match std::env::var("STRATA_LORA_QUANT") {
+        Ok(v) if !v.trim().is_empty() => v.trim().to_ascii_lowercase(),
+        _ => "mixed".to_string(),
+    }
+}
+
+/// Choose the GGUF storage type for a merged LoRA tensor.
+/// Rows must align to the quant type's block size (`256` for K-quants, `32` for `Q8_0`).
+fn select_lora_quant_type(name: &str, cols: usize, mode: &str) -> GgmlType {
+    if mode == "f32" || cols % 32 != 0 {
+        return GgmlType::F32;
+    }
+    let desired = match mode {
+        "q8_0" | "q8" => GgmlType::Q8_0,
+        "q5_k" | "q5k" => GgmlType::Q5K,
+        "q6_k" | "q6k" => GgmlType::Q6K,
+        _ => {
+            // Default "mixed" policy:
+            //   ssm_out -> Q5_K
+            //   attn_output, ffn_down_shexp, and other projections -> Q6_K
+            if name.contains("ssm_out") {
+                GgmlType::Q5K
+            } else if name.contains("attn_output") || name.contains("ffn_down_shexp") {
+                GgmlType::Q6K
+            } else {
+                GgmlType::Q6K
+            }
+        }
+    };
+    if matches!(desired, GgmlType::Q5K | GgmlType::Q6K) && cols % 256 != 0 {
+        GgmlType::Q8_0
+    } else {
+        desired
+    }
+}
+
+fn ggml_type_to_u32(ty: GgmlType) -> u32 {
+    match ty {
+        GgmlType::F32 => 0,
+        GgmlType::Q8_0 => 8,
+        GgmlType::Q5K => 13,
+        GgmlType::Q6K => 14,
+        _ => 0,
+    }
+}
+
+fn summarize_baked_tensors<'a>(names: &[&String], built: &HashMap<String, Tensor<'a>>) -> (String, u64) {
+    let (mut n_q5k, mut n_q6k, mut n_q8, mut n_f32, mut n_other) = (0usize, 0usize, 0usize, 0usize, 0usize);
+    let mut total_bytes: u64 = 0;
+    for name in names {
+        if let Some(t) = built.get(*name) {
+            total_bytes += t.data.len() as u64;
+            match t.ty {
+                GgmlType::Q5K => n_q5k += 1,
+                GgmlType::Q6K => n_q6k += 1,
+                GgmlType::Q8_0 => n_q8 += 1,
+                GgmlType::F32 => n_f32 += 1,
+                _ => n_other += 1,
+            }
+        }
+    }
+    let mut parts = Vec::new();
+    if n_q5k > 0 { parts.push(format!("Q5_K: {n_q5k}")); }
+    if n_q6k > 0 { parts.push(format!("Q6_K: {n_q6k}")); }
+    if n_q8 > 0 { parts.push(format!("Q8_0: {n_q8}")); }
+    if n_f32 > 0 { parts.push(format!("F32: {n_f32}")); }
+    if n_other > 0 { parts.push(format!("other: {n_other}")); }
+    (parts.join(", "), total_bytes)
+}
+
+/// Quantize f32 weights to GGML `Q8_0` (34 bytes per 32 elements: f16 scale `d` + 32 x i8).
+fn quantize_q8_0(w: &[f32]) -> Box<[u8]> {
+    debug_assert_eq!(w.len() % 32, 0);
+    let n_blocks = w.len() / 32;
+    let mut qbytes = vec![0u8; n_blocks * 34];
+    qbytes.par_chunks_mut(34).enumerate().for_each(|(bi, blk)| {
+        let slice = &w[bi * 32..(bi + 1) * 32];
+        let mut amax = 0.0f32;
+        for &v in slice {
+            let a = v.abs();
+            if a > amax { amax = a; }
+        }
+        let d_f16 = half::f16::from_f32(amax / 127.0f32);
+        let d = d_f16.to_f32();
+        let id = if d != 0.0 { 1.0f32 / d } else { 0.0f32 };
+        let h = d_f16.to_le_bytes();
+        blk[0] = h[0];
+        blk[1] = h[1];
+        for i in 0..32 {
+            let q = (slice[i] * id).round().clamp(-127.0, 127.0) as i8;
+            blk[2 + i] = q as u8;
+        }
+    });
+    qbytes.into_boxed_slice()
+}
+
+/// Quantize f32 weights to GGML `Q5_K` (176 bytes per 256 elements).
+/// Layout matches `crate::quant::unpack_q5k` and `src/cuda/kernels.cu` (`deq8<13>` / `QI<13>`):
+/// - `[0..2]`:   f16 `d` (super-block scale for 6-bit sub-block scales)
+/// - `[2..4]`:   f16 `dmin` (super-block scale for 6-bit sub-block mins)
+/// - `[4..16]`:  12 bytes packed 6-bit scales & mins (`scale_min_k4`)
+/// - `[16..48]`: 32 bytes `qh` (bit `2*j` / `2*j+1` holds MSB bit 4 of each 5-bit code)
+/// - `[48..176]`: 128 bytes `qs` (low 4 bits, pairs of 32-element sub-blocks in lo/hi nibbles)
+fn quantize_q5_k(w: &[f32]) -> Box<[u8]> {
+    debug_assert_eq!(w.len() % 256, 0);
+    let n_blocks = w.len() / 256;
+    let mut qbytes = vec![0u8; n_blocks * 176];
+    qbytes.par_chunks_mut(176).enumerate().for_each(|(bi, blk)| {
+        let slice = &w[bi * 256..(bi + 1) * 256];
+        let mut sub_scales = [0.0f32; 8];
+        let mut sub_mins = [0.0f32; 8];
+        let mut max_scale = 0.0f32;
+        let mut max_min = 0.0f32;
+
+        for sb in 0..8 {
+            let x = &slice[sb * 32..(sb + 1) * 32];
+            let mut xmin = 0.0f32;
+            let mut xmax = x[0];
+            for &v in x {
+                if v < xmin { xmin = v; }
+                if v > xmax { xmax = v; }
+            }
+            let s = (xmax - xmin).max(0.0) / 31.0f32;
+            let m = -xmin; // >= 0.0
+            sub_scales[sb] = s;
+            sub_mins[sb] = m;
+            if s > max_scale { max_scale = s; }
+            if m > max_min { max_min = m; }
+        }
+
+        let d_f16 = half::f16::from_f32(max_scale / 63.0f32);
+        let dmin_f16 = half::f16::from_f32(max_min / 63.0f32);
+        let d_eff = d_f16.to_f32();
+        let dmin_eff = dmin_f16.to_f32();
+        blk[0..2].copy_from_slice(&d_f16.to_le_bytes());
+        blk[2..4].copy_from_slice(&dmin_f16.to_le_bytes());
+
+        let mut sc = [0u8; 8];
+        let mut mn = [0u8; 8];
+        for sb in 0..8 {
+            sc[sb] = if d_eff > 0.0 {
+                (sub_scales[sb] / d_eff).round().clamp(0.0, 63.0) as u8
+            } else {
+                0
+            };
+            mn[sb] = if dmin_eff > 0.0 {
+                (sub_mins[sb] / dmin_eff).round().clamp(0.0, 63.0) as u8
+            } else {
+                0
+            };
+        }
+
+        // Pack 6-bit scales and mins into blk[4..16] (inverse of `quant::scale_min_k4`).
+        let scales = &mut blk[4..16];
+        for j in 0..4 {
+            scales[j] = sc[j] & 63;
+            scales[j + 4] = mn[j] & 63;
+        }
+        for j in 4..8 {
+            scales[j + 4] = (sc[j] & 0x0F) | ((mn[j] & 0x0F) << 4);
+            scales[j - 4] |= ((sc[j] >> 4) & 0x03) << 6;
+            scales[j] |= ((mn[j] >> 4) & 0x03) << 6;
+        }
+
+        let mut qh = [0u8; 32];
+        for j in 0..4 {
+            let sb1 = 2 * j;
+            let sb2 = 2 * j + 1;
+            let d1 = d_eff * sc[sb1] as f32;
+            let m1 = dmin_eff * mn[sb1] as f32;
+            let id1 = if d1 > 0.0 { 1.0f32 / d1 } else { 0.0f32 };
+            let d2 = d_eff * sc[sb2] as f32;
+            let m2 = dmin_eff * mn[sb2] as f32;
+            let id2 = if d2 > 0.0 { 1.0f32 / d2 } else { 0.0f32 };
+            let u1 = 1u8 << sb1;
+            let u2 = 1u8 << sb2;
+            let o1 = sb1 * 32;
+            let o2 = sb2 * 32;
+            let qs_off = 48 + 32 * j;
+            for l in 0..32 {
+                let q1 = ((slice[o1 + l] + m1) * id1).round().clamp(0.0, 31.0) as u8;
+                let q2 = ((slice[o2 + l] + m2) * id2).round().clamp(0.0, 31.0) as u8;
+                blk[qs_off + l] = (q1 & 0x0F) | ((q2 & 0x0F) << 4);
+                if (q1 & 16) != 0 { qh[l] |= u1; }
+                if (q2 & 16) != 0 { qh[l] |= u2; }
+            }
+        }
+        blk[16..48].copy_from_slice(&qh);
+    });
+    qbytes.into_boxed_slice()
+}
+
+/// Quantize f32 weights to GGML `Q6_K` (210 bytes per 256 elements).
+/// Layout matches `crate::quant::unpack_q6k` and `src/cuda/kernels.cu` (`deq8<14>` / `QI<14>`):
+/// - `[0..128]`:   `ql` (low 4 bits)
+/// - `[128..192]`: `qh` (high 2 bits)
+/// - `[192..208]`: 16 x i8 sub-block scales (16 elements per sub-block)
+/// - `[208..210]`: f16 `d` (super-block scale)
+fn quantize_q6_k(w: &[f32]) -> Box<[u8]> {
+    debug_assert_eq!(w.len() % 256, 0);
+    let n_blocks = w.len() / 256;
+    let mut qbytes = vec![0u8; n_blocks * 210];
+    qbytes.par_chunks_mut(210).enumerate().for_each(|(bi, blk)| {
+        let slice = &w[bi * 256..(bi + 1) * 256];
+        let mut sub_scales = [0.0f32; 16];
+        let mut max_scale = 0.0f32;
+        for ib in 0..16 {
+            let x = &slice[ib * 16..(ib + 1) * 16];
+            let mut amax = 0.0f32;
+            for &v in x {
+                let a = v.abs();
+                if a > amax { amax = a; }
+            }
+            let s = amax / 31.0f32;
+            sub_scales[ib] = s;
+            if s > max_scale { max_scale = s; }
+        }
+
+        let d_f16 = half::f16::from_f32(max_scale / 127.0f32);
+        let d_eff = d_f16.to_f32();
+        blk[208..210].copy_from_slice(&d_f16.to_le_bytes());
+
+        let mut q = [32u8; 256];
+        for ib in 0..16 {
+            let sc_i8 = if d_eff > 0.0 {
+                (sub_scales[ib] / d_eff).round().clamp(-127.0, 127.0) as i8
+            } else {
+                0i8
+            };
+            blk[192 + ib] = sc_i8 as u8;
+            let dl = d_eff * sc_i8 as f32;
+            let idl = if dl != 0.0 { 1.0f32 / dl } else { 0.0f32 };
+            let x = &slice[ib * 16..(ib + 1) * 16];
+            for i in 0..16 {
+                let qi = (x[i] * idl).round().clamp(-32.0, 31.0) as i32 + 32;
+                q[ib * 16 + i] = qi as u8;
+            }
+        }
+
+        for n in 0..2 {
+            let yo = 128 * n;
+            let ql_off = 64 * n;
+            let qh_off = 128 + 32 * n;
+            for l in 0..32 {
+                let q1 = q[yo + l];
+                let q2 = q[yo + l + 32];
+                let q3 = q[yo + l + 64];
+                let q4 = q[yo + l + 96];
+                blk[ql_off + l] = (q1 & 0x0F) | ((q3 & 0x0F) << 4);
+                blk[ql_off + l + 32] = (q2 & 0x0F) | ((q4 & 0x0F) << 4);
+                blk[qh_off + l] = ((q1 >> 4) & 3)
+                    | (((q2 >> 4) & 3) << 2)
+                    | (((q3 >> 4) & 3) << 4)
+                    | (((q4 >> 4) & 3) << 6);
+            }
+        }
+    });
+    qbytes.into_boxed_slice()
+}
+
+struct Fnv128(u128);
+
+impl Fnv128 {
+    fn new() -> Self {
+        Self(0x6c62272e07bb0142_62b821756295c58d_u128)
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        const PRIME: u128 = 0x0000000001000000_000000000000013b_u128;
+        for &b in bytes {
+            self.0 ^= b as u128;
+            self.0 = self.0.wrapping_mul(PRIME);
+        }
+    }
+    fn write_u64(&mut self, v: u64) { self.write(&v.to_le_bytes()); }
+    fn write_u32(&mut self, v: u32) { self.write(&v.to_le_bytes()); }
+    fn write_file_meta(&mut self, p: &std::path::Path) {
+        self.write(p.to_string_lossy().as_bytes());
+        self.write(&[0xFF]);
+        if let Ok(md) = std::fs::metadata(p) {
+            self.write_u64(md.len());
+            if let Ok(mt) = md.modified() {
+                if let Ok(dur) = mt.duration_since(std::time::UNIX_EPOCH) {
+                    self.write_u64(dur.as_secs());
+                    self.write_u32(dur.subsec_nanos());
+                }
+            }
+        }
+    }
+    fn finish(self) -> [u8; 16] { self.0.to_le_bytes() }
+}
+
+/// Extract `--lora <path[:scale]>` file paths from CLI args (mirroring `main.rs::lora_specs`).
+fn cli_lora_paths() -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        let raw = if arg == "--lora" {
+            args.next()
+        } else if let Some(rest) = arg.strip_prefix("--lora=") {
+            Some(rest.to_string())
+        } else {
+            None
+        };
+        if let Some(s) = raw {
+            let p = if let Some(idx) = s.rfind(':') {
+                if s[idx + 1..].parse::<f32>().is_ok() { &s[..idx] } else { s.as_str() }
+            } else {
+                s.as_str()
+            };
+            out.push(std::path::PathBuf::from(p));
+        }
+    }
+    out
+}
+
+fn compute_lora_cache_info(
+    g: &Gguf,
+    loras: &[crate::model::Lora],
+    base_meta: &[(String, usize, usize, GgmlType)],
+    quant_mode: &str,
+) -> (std::path::PathBuf, [u8; 16]) {
+    let mut h = Fnv128::new();
+    h.write(b"rsml_v1:");
+    h.write(quant_mode.as_bytes());
+    h.write(&[0]);
+
+    // Base model first shard path, size, mtime.
+    if let Some(first_t) = g.tensors.values().find(|t| t.file == 0).or_else(|| g.tensors.values().next()) {
+        let (base_path, _) = g.file_of(first_t);
+        h.write_file_meta(base_path);
+    }
+
+    // LoRA CLI paths, sizes, mtimes (if invoked via CLI).
+    let lora_paths = cli_lora_paths();
+    h.write_u32(lora_paths.len() as u32);
+    for p in &lora_paths {
+        h.write_file_meta(p);
+    }
+
+    // In-memory LoRA scales, alphas, shapes, and sampled weights (covers non-CLI callers too).
+    h.write_u32(loras.len() as u32);
+    for lora in loras {
+        h.write_u32(lora.scale.to_bits());
+        h.write_u32(lora.alpha.to_bits());
+        let mut keys: Vec<&String> = lora.entries.keys().collect();
+        keys.sort();
+        h.write_u32(keys.len() as u32);
+        for k in keys {
+            let e = &lora.entries[k];
+            h.write(k.as_bytes());
+            h.write_u64(e.rank as u64);
+            h.write_u64(e.in_dim as u64);
+            h.write_u64(e.out_dim as u64);
+            h.write_u64(e.n_expert as u64);
+            if let Some(a0) = e.a.first() {
+                h.write_u64(a0.len() as u64);
+                for &idx in &[0, a0.len() / 2, a0.len().saturating_sub(1)] {
+                    if let Some(&v) = a0.get(idx) { h.write_u32(v.to_bits()); }
+                }
+            }
+            if let Some(b0) = e.b.first() {
+                h.write_u64(b0.len() as u64);
+                for &idx in &[0, b0.len() / 2, b0.len().saturating_sub(1)] {
+                    if let Some(&v) = b0.get(idx) { h.write_u32(v.to_bits()); }
+                }
+            }
+        }
+    }
+
+    // Target tensor shapes & base types.
+    h.write_u32(base_meta.len() as u32);
+    for (name, rows, cols, ty) in base_meta {
+        h.write(name.as_bytes());
+        h.write_u64(*rows as u64);
+        h.write_u64(*cols as u64);
+        h.write(ty.name().as_bytes());
+    }
+
+    let key = h.finish();
+    let hex_prefix: String = key[..8].iter().map(|b| format!("{b:02x}")).collect();
+
+    let cache_dir = match std::env::var("STRATA_LORA_CACHE_DIR") {
+        Ok(d) if !d.trim().is_empty() => std::path::PathBuf::from(d.trim()),
+        _ => lora_paths
+            .first()
+            .and_then(|p| p.parent())
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| std::env::temp_dir().join("strata_lora_cache")),
+    };
+
+    let stem = lora_paths
+        .first()
+        .and_then(|p| p.file_stem())
+        .and_then(|s| s.to_str())
+        .map(|s| s.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect::<String>())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "lora_merged".to_string());
+
+    let file_name = format!("{stem}_{hex_prefix}.rsml.bin");
+    (cache_dir.join(file_name), key)
+}
+
+fn try_load_lora_cache(
+    path: &std::path::Path,
+    expected_key: [u8; 16],
+    base_meta: &[(String, usize, usize, GgmlType)],
+) -> Option<Vec<(String, GgmlType, usize, usize, Box<[u8]>)>> {
+    let raw = std::fs::read(path).ok()?;
+    if raw.len() < 8 + 16 + 4 + 8 { return None; }
+    if &raw[0..8] != RSML_MAGIC || &raw[raw.len() - 8..] != RSML_END { return None; }
+    if &raw[8..24] != &expected_key { return None; }
+
+    let body_end = raw.len() - 8;
+    let mut pos = 24usize;
+    let read_u32 = |pos: &mut usize| -> Option<u32> {
+        let end = pos.checked_add(4)?;
+        if end > body_end { return None; }
+        let v = u32::from_le_bytes(raw[*pos..end].try_into().ok()?);
+        *pos = end;
+        Some(v)
+    };
+    let read_u64 = |pos: &mut usize| -> Option<u64> {
+        let end = pos.checked_add(8)?;
+        if end > body_end { return None; }
+        let v = u64::from_le_bytes(raw[*pos..end].try_into().ok()?);
+        *pos = end;
+        Some(v)
+    };
+
+    let count = read_u32(&mut pos)? as usize;
+    if count != base_meta.len() { return None; }
+
+    let expected_map: HashMap<&str, (usize, usize)> =
+        base_meta.iter().map(|(n, r, c, _)| (n.as_str(), (*r, *c))).collect();
+    let mut out = Vec::with_capacity(count);
+    let mut seen = std::collections::HashSet::with_capacity(count);
+
+    for _ in 0..count {
+        let name_len = read_u32(&mut pos)? as usize;
+        let name_end = pos.checked_add(name_len)?;
+        if name_end > body_end { return None; }
+        let name = std::str::from_utf8(&raw[pos..name_end]).ok()?.to_string();
+        pos = name_end;
+
+        let &(exp_rows, exp_cols) = expected_map.get(name.as_str())?;
+        if !seen.insert(name.clone()) { return None; }
+
+        let ty = GgmlType::from_u32(read_u32(&mut pos)?).ok()?;
+        let rows = usize::try_from(read_u64(&mut pos)?).ok()?;
+        let cols = usize::try_from(read_u64(&mut pos)?).ok()?;
+        let data_len = usize::try_from(read_u64(&mut pos)?).ok()?;
+        if rows != exp_rows || cols != exp_cols { return None; }
+        if data_len != rows.checked_mul(ty.row_bytes(cols as u64))? { return None; }
+
+        let data_end = pos.checked_add(data_len)?;
+        if data_end > body_end { return None; }
+        let bytes = raw[pos..data_end].to_vec().into_boxed_slice();
+        pos = data_end;
+        out.push((name, ty, rows, cols, bytes));
+    }
+
+    if pos != body_end { return None; }
+    Some(out)
+}
+
+fn save_lora_cache<'a>(
+    path: &std::path::Path,
+    key: [u8; 16],
+    names: &[&String],
+    built: &HashMap<String, Tensor<'a>>,
+) -> anyhow::Result<()> {
+    use std::io::{BufWriter, Write};
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let tmp_name = format!(
+        "{}.{}.tmp",
+        path.file_name().and_then(|s| s.to_str()).unwrap_or("lora_cache"),
+        std::process::id()
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+
+    let write_res: anyhow::Result<()> = (|| {
+        let f = std::fs::File::create(&tmp_path)?;
+        let mut w = BufWriter::with_capacity(4 * 1024 * 1024, f);
+        w.write_all(RSML_MAGIC)?;
+        w.write_all(&key)?;
+        w.write_all(&(names.len() as u32).to_le_bytes())?;
+        for name in names {
+            let t = built.get(*name).with_context(|| format!("missing baked tensor {name}"))?;
+            let nb = name.as_bytes();
+            w.write_all(&(nb.len() as u32).to_le_bytes())?;
+            w.write_all(nb)?;
+            w.write_all(&ggml_type_to_u32(t.ty).to_le_bytes())?;
+            w.write_all(&(t.rows as u64).to_le_bytes())?;
+            w.write_all(&(t.cols as u64).to_le_bytes())?;
+            w.write_all(&(t.data.len() as u64).to_le_bytes())?;
+            w.write_all(t.data)?;
+        }
+        w.write_all(RSML_END)?;
+        w.flush()?;
+        Ok(())
+    })();
+
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+
+    if let Err(first_err) = std::fs::rename(&tmp_path, path) {
+        // On Windows, rename over an existing file can fail; replace cleanly.
+        let _ = std::fs::remove_file(path);
+        if let Err(second_err) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            anyhow::bail!("rename cache failed: {first_err} / {second_err}");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod lora_quant_tests {
+    use super::*;
+
+    #[test]
+    fn quantize_q5_k_and_q6_k_roundtrip() {
+        let n = 512usize;
+        let src: Vec<f32> = (0..n)
+            .map(|i| ((i as f32 * 0.137).sin() * 1.5) + ((i as f32 * 0.031).cos() * 0.4))
+            .collect();
+
+        let q5 = quantize_q5_k(&src);
+        assert_eq!(q5.len(), (n / 256) * 176);
+        let mut out5 = vec![0.0f32; n];
+        dequant_row(GgmlType::Q5K, &q5, &mut out5);
+        let max_err5 = src.iter().zip(&out5).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_err5 < 0.15, "Q5_K max abs error too large: {max_err5}");
+
+        let q6 = quantize_q6_k(&src);
+        assert_eq!(q6.len(), (n / 256) * 210);
+        let mut out6 = vec![0.0f32; n];
+        dequant_row(GgmlType::Q6K, &q6, &mut out6);
+        let max_err6 = src.iter().zip(&out6).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_err6 < 0.08, "Q6_K max abs error too large: {max_err6}");
+
+        let q8 = quantize_q8_0(&src);
+        assert_eq!(q8.len(), (n / 32) * 34);
+        let mut out8 = vec![0.0f32; n];
+        dequant_row(GgmlType::Q8_0, &q8, &mut out8);
+        let max_err8 = src.iter().zip(&out8).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_err8 < 0.03, "Q8_0 max abs error too large: {max_err8}");
+    }
 }

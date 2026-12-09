@@ -1,4 +1,39 @@
-# RustingStrata
+# RustingStrata (GTX 1650 / 4GB VRAM Fork)
+
+> **Fork of [RustingStudio/RustingStrata](https://github.com/RustingStudio/RustingStrata)** (base commit `2df232d`), tuned for **Turing (`sm_75`) / 4 GiB VRAM + 24 GiB RAM** Windows environments running large sparse MoE models such as `Qwen4-35B-A3B`.
+
+## Key Additions in This Fork
+
+- **Turing (`sm_75`) & 4 GiB VRAM tuning**: CUDA kernel / expert-cache / prefill optimizations for low-VRAM GPUs (GTX 1650).
+- **CPU MoE `--tail-skip`**: Prunes lowest-weight CPU-offloaded experts during decode to trade minimal quality for major speedups on DDR4-2133 systems.
+- **LoRA merged-tensor disk cache**: Pre-merged, pre-quantized LoRA tensor caching (`STRATA_LORA_CACHE_DIR` or system temp dir).
+
+## Quick Benchmark (`Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS`, 25.19 GiB)
+
+Hardware: **NVIDIA GeForce GTX 1650 (4 GiB, `sm_75`) + AMD Ryzen 5 5500 (6C/12T) + 24 GiB DDR4-2133 (Windows 11 Pro native)**  
+Full report: [jimoto-no-llm/bench-of-us PR #70](https://github.com/jimoto-no-llm/bench-of-us/pull/70)
+
+| Mode | Settings | Decode | RAM (Peak WS / Private) | GPU Peak (Free) |
+|---|---|---:|---|---|
+| `bench` (`pp256/tg128`, lossless) | `--mtp 1 --spec-type suffix,ngram-mod --spec-draft-n-max 16 --chunk 256` | **29.7 tok/s** | — | — |
+| `bench` (`pp256/tg128`, `--tail-skip 4`) | Same + `--tail-skip 4` | **44.4 tok/s** | — | — |
+| Real JA + Rust gen (128 tok) | `--mtp 0 --spec-type suffix,ngram-mod --spec-draft-n-max 16 --chunk 128 --tail-skip 2` | **33.66 tok/s** | — | — |
+| Real JA + Rust gen (384 tok, no `--pin`) | Same (recommended low-RAM runtime) | **31.42 tok/s** | **3.26 GiB / 2.87 GiB** | **3,570 MiB** (366 MiB free, 56°C) |
+
+### Example Command (Windows Native, 4 GiB VRAM / 6C CPU)
+
+```powershell
+rustingstrata.exe generate `
+  --model Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf `
+  --prompt "Rustでメモリ安全なシングルトンパターンを実装する簡潔な方法と注意点を日本語とコード例で教えてください。" `
+  -n 384 --gpu --kv turbo2 --cache-ram 0 --ctx 4096 --threads 5 `
+  --mtp 0 --spec-type suffix,ngram-mod --spec-draft-n-max 16 `
+  --chunk 128 --vram-margin 250 --tail-skip 2
+```
+
+---
+
+## Upstream README
 
 [![Reviewed by Aletheore](https://img.shields.io/badge/Reviewed%20by-Aletheore-16140F)](https://aletheore.com)
 
